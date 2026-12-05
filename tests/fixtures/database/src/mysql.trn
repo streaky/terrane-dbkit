@@ -63,6 +63,59 @@ async function mysql-values-scenario; dsn string
         await database.close;
     print; 'mysql-values=true'
 
+async function mysql-native-types-scenario; dsn string
+    database = await connect; (instance config; 'mysql', dsn)
+    try
+        await database.execute; 'DROP TABLE IF EXISTS dbkit_mysql_native_types'
+        create = ('CREATE TABLE dbkit_mysql_native_types (' +
+            'unsigned_flag TINYINT(1) UNSIGNED, narrow FLOAT, ' +
+            'u8 TINYINT UNSIGNED, u16 SMALLINT UNSIGNED, u24 MEDIUMINT UNSIGNED, ' +
+            'u32 INT UNSIGNED, u64 BIGINT UNSIGNED, model_year YEAR, flags BIT(12), ' +
+            "color ENUM('red', 'blue'), fixed_text CHAR(4), fixed_bytes BINARY(4), " +
+            'tiny_text TINYTEXT, regular_text TEXT, medium_text MEDIUMTEXT, long_text LONGTEXT, ' +
+            'tiny_bytes TINYBLOB, regular_bytes BLOB, medium_bytes MEDIUMBLOB, long_bytes LONGBLOB, ' +
+            'document JSON) DEFAULT CHARSET=utf8mb4')
+        await database.execute; create
+        insert = ('INSERT INTO dbkit_mysql_native_types VALUES (' +
+            '255, -2.5, 255, 65535, 16777215, 4294967295, 9223372036854775807, ' +
+            "2026, b'101001010001', 'blue', 'code', X'FF01', " +
+            "'tiny ☃', 'short ☃', 'medium ☃', 'long ☃', " +
+            "X'00FF', X'3432', X'02FF', X'03FF', '42')")
+        await database.execute; insert
+        rows = await database.query; 'SELECT * FROM dbkit_mysql_native_types'
+        record = rows.fetch;
+        if record != none
+            assert-equal-bool; ((record.named; 'unsigned_flag').as-bool;), true
+            assert-equal-bool; ((record.named; 'narrow').as-real;) == -2.5, true
+            assert-equal-int; ((record.named; 'u8').as-integer;), 255
+            assert-equal-int; ((record.named; 'u16').as-integer;), 65535
+            assert-equal-int; ((record.named; 'u24').as-integer;), 16777215
+            assert-equal-int; ((record.named; 'u32').as-integer;), 4294967295
+            assert-equal-int; ((record.named; 'u64').as-integer;), 9223372036854775807
+            assert-equal-int; ((record.named; 'model_year').as-integer;), 2026
+            assert-equal-int; ((record.named; 'flags').as-integer;), 2641
+            assert-equal-string; ((record.named; 'color').as-text;), 'blue'
+            assert-equal-string; ((record.named; 'fixed_text').as-text;), 'code'
+            assert-equal-bool; ((record.named; 'fixed_bytes').as-bytes;) == b'\xff\x01\0\0', true
+            assert-equal-string; ((record.named; 'tiny_text').as-text;), 'tiny ☃'
+            assert-equal-string; ((record.named; 'regular_text').as-text;), 'short ☃'
+            assert-equal-string; ((record.named; 'medium_text').as-text;), 'medium ☃'
+            assert-equal-string; ((record.named; 'long_text').as-text;), 'long ☃'
+            assert-equal-bool; ((record.named; 'tiny_bytes').as-bytes;) == b'\0\xff', true
+            # Same payload as the JSON column; the wire collation, not the
+            # contents, must decide whether dbkit returns bytes or text.
+            assert-equal-bool; ((record.named; 'regular_bytes').as-bytes;) == b'42', true
+            assert-equal-bool; ((record.named; 'medium_bytes').as-bytes;) == b'\x02\xff', true
+            assert-equal-bool; ((record.named; 'long_bytes').as-bytes;) == b'\x03\xff', true
+            # A scalar avoids relying on server-specific JSON whitespace or key order.
+            assert-equal-string; ((record.named; 'document').as-text;), '42'
+        else
+            throw scenario-failure
+        assert-equal-bool; (rows.fetch;) == none, true
+    finally
+        await database.close;
+    print; 'mysql-native-types=true'
+
 async function mysql-errors-scenario; dsn string
     database = await connect; (instance config; 'mysql', dsn)
     try

@@ -101,22 +101,6 @@ async function use-postgres-wrapper int; prepared shared ref statement, execute 
         return 23
     throw scenario-failure
 
-async function expect-wrapper-error; prepared shared ref statement, code string
-    rejected bool = false
-    try
-        await prepared.query;
-    catch database-error as failure
-        assert-equal-string; (error-details; failure).code, code
-        rejected = true
-    assert-equal-bool; rejected, true
-    rejected = false
-    try
-        await prepared.execute;
-    catch database-error as failure
-        assert-equal-string; (error-details; failure).code, code
-        rejected = true
-    assert-equal-bool; rejected, true
-
 async function check-postgres-wrapper-busy; prepared shared ref statement, observer shared ref connection, pid int64, execute bool
     group = task-group; int
     group.spawn; (use-postgres-wrapper; prepared, execute)

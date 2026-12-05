@@ -1233,6 +1233,8 @@ dependencies = [
  "indexmap",
  "libsqlite3-sys",
  "log",
+ "serde_core",
+ "serde_json",
  "smallvec",
  "sqlx",
  "sqlx-core",

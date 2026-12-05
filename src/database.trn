@@ -71,6 +71,18 @@ private function row-value native-value; record ref native-row, index int
 private function value-kind string; value ref native-value
     return (value.type_info;).name;
 
+# SQLx 0.9's uncached prepare is exposed only through the hidden describe API.
+# Retire this bridge when the projection exposes MySQL describe and its columns.
+private async function mysql-describe-columns (list of string)|none; native mutable ref mysql-connection, sql native-sql
+    columns (list of string)|none = rust
+        ::sqlx::Executor::describe(&mut *native, sql).await.ok().map(|description| {
+            let names = description.columns.iter()
+                .map(|column| ::sqlx::Column::name(column).to_owned())
+                .collect();
+            terrane_collection_support::List::new(names)
+        })
+    return move columns
+
 # SQLx transaction depth does not track raw BEGIN/COMMIT or implicit SQLite
 # rollback. Inspect the actual connection while its worker is exclusively locked.
 # Retirement requires an awaitable projected handle loan and safe autocommit
@@ -279,19 +291,6 @@ private class database-driver
             # Leave the wire marked unsafe so lease restoration retires it.
             return
 
-    private mutable async function prepare-mysql-native mysql-statement; native mutable ref mysql-connection, sql native-sql, operation string, fresh bool = false
-        this.mysql-wire-active = true
-        try
-            if fresh
-                await native.clear_cached_statements;
-            types list of mysql-type-info = list;
-            prepared mysql-statement = await native.prepare_with; sql, types
-            this.mysql-wire-active = false
-            return move prepared
-        catch throwable
-            await this.recover-mysql-state; native
-            throw mysql-failure; operation
-
     private mutable function register int; slot statement-slot
         this.next-id = this.next-id + 1
         this.statements.set; this.next-id, move slot
@@ -351,6 +350,7 @@ private class database-driver
             fence-text = 'PRAGMA table_list'
             fence-sql = checked-sql; fence-text
             fence-arguments = native-arguments::default;
+            # Run the schema fence without reusing SQLx 0.9's stale-schema metadata.
             await native-query; fence-sql, move fence-arguments
                 .persistent; false
                 .execute; native
@@ -414,11 +414,19 @@ private class database-driver
         native = this.acquire-mysql; 'prepare'
         try
             sql = checked-sql; plan.sql
-            prepared = await this.prepare-mysql-native; native, sql, 'prepare'
+            this.mysql-wire-active = true
+            types list of mysql-type-info = list;
+            prepared mysql-statement = await native.prepare_with; sql, types
+            this.mysql-wire-active = false
             if (mysql-parameter-count; prepared) != plan.names.length
                 throw this.failure; 'sql-syntax', 'prepare', 'MySQL parameter positions do not match the SQL plan'
             id = this.register; (instance statement-slot; none, none, move prepared)
             return shared ref (instance statement; owner, id, plan.names)
+        catch database-error as failure
+            throw failure
+        catch throwable
+            await this.recover-mysql-state; native
+            throw mysql-failure; 'prepare'
         finally
             this.restore-mysql; move native
 
@@ -662,10 +670,12 @@ public class statement
                 fence-text = 'PRAGMA table_list'
                 fence-sql = checked-sql; fence-text
                 fence-arguments = native-arguments::default;
+                # Run the schema fence without reusing SQLx 0.9's stale-schema metadata.
                 await native-query; fence-sql, move fence-arguments
                     .persistent; false
                     .execute; native
                 sql = statement-sql; prepared
+                # Non-persistent execution avoids reusing stale column metadata after DDL.
                 result native-query-result = await native-query; sql, move arguments
                     .persistent; false
                     .execute; native
@@ -698,11 +708,13 @@ public class statement
                 fence-text = 'PRAGMA table_list'
                 fence-sql = checked-sql; fence-text
                 fence-arguments = native-arguments::default;
+                # Run the schema fence without reusing SQLx 0.9's stale-schema metadata.
                 await native-query; fence-sql, move fence-arguments
                     .persistent; false
                     .execute; native
                 await native.clear_cached_statements;
                 sql = statement-sql; prepared
+                # Non-persistent execution avoids reusing stale column metadata after DDL.
                 native-records list of native-row = await native-query; sql, move arguments
                     .persistent; false
                     .fetch_all; native
@@ -880,8 +892,16 @@ public class statement
                 await owner.refresh-mysql; native
                 records list of row = list;
                 if native-records.length == 0
-                    current = await owner.prepare-mysql-native; native, (mysql-statement-sql; prepared), 'query', true
-                    return instance result-set; (mysql-columns; current), records
+                    # With no row to carry execution metadata, fetch fresh names
+                    # after DDL without evicting cached execution statements.
+                    describe-sql = mysql-statement-sql; prepared
+                    owner.mysql-wire-active = true
+                    current = await mysql-describe-columns; native, describe-sql
+                    if current != none
+                        owner.mysql-wire-active = false
+                        return instance result-set; move current, records
+                    await owner.recover-mysql-state; native
+                    throw mysql-failure; 'query'
                 columns list of string = list;
                 first-row bool = true
                 for record in ref native-records

@@ -154,6 +154,22 @@ public async function postgres-cancellation-scenario; dsn string
     heavy.close;
     await database.close;
 
+async function expect-wrapper-error; prepared shared ref statement, code string
+    rejected bool = false
+    try
+        await prepared.query;
+    catch database-error as failure
+        assert-equal-string; (error-details; failure).code, code
+        rejected = true
+    assert-equal-bool; rejected, true
+    rejected = false
+    try
+        await prepared.execute;
+    catch database-error as failure
+        assert-equal-string; (error-details; failure).code, code
+        rejected = true
+    assert-equal-bool; rejected, true
+
 async function wait-for-mysql-locking-read; running shared ref statement
     for attempt in (range; 0, 500)
         rows = await running.query;

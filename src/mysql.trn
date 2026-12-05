@@ -22,34 +22,67 @@ private function mysql-connect-options mysql-options; dsn ref string
     catch native-sqlx-error
         throw database-error; 'configuration', 'connect', 'invalid MySQL connection URL', '', 'mysql'
 
+# Trim a modifier only when it is a separate word. The input is already
+# stripped of trailing whitespace.
+private function mysql-control-prefix string|none; text ref string, modifier string
+    prefix = text.trim.end; modifier
+    command = prefix.trim.end;
+    if prefix != command
+        return command
+    return none
+
 # Only these complete, unquoted forms can bypass prepared execution. Return
 # canonical SQL, never user text: unlike COM_STMT_PREPARE, COM_QUERY permits
 # multiple statements, and the general scanner assumes the default SQL mode.
 private function mysql-literal-control string|none; text ref string
-    return rust
-        let text = text.trim_ascii();
-        let text = text.strip_suffix(';').unwrap_or(text);
-        let mut words = text.split_ascii_whitespace();
-        match (words.next(), words.next(), words.next()) {
-            (Some(first), Some(second), None)
-                if first.eq_ignore_ascii_case("START") && second.eq_ignore_ascii_case("TRANSACTION") =>
-                    Some("START TRANSACTION".to_owned()),
-            (Some(first), second, None) if second.is_none_or(|word| word.eq_ignore_ascii_case("WORK")) => {
-                ["BEGIN", "COMMIT", "ROLLBACK"].into_iter()
-                    .find(|command| first.eq_ignore_ascii_case(command))
-                    .map(str::to_owned)
-            }
-            _ => None,
-        }
+    # Keep SQL keywords and whitespace ASCII-only before using Unicode text
+    # operations, and reject non-control candidates without copying them.
+    letters int = 0
+    for byte in text.bytes
+        if byte == 32 or byte == 9 or byte == 10 or byte == 12 or byte == 13 or byte == 59
+            continue
+        if (byte < 65 or byte > 90) and (byte < 97 or byte > 122)
+            return none
+        if letters == 0 and byte != 66 and byte != 98 and byte != 67 and byte != 99 and byte != 82 and byte != 114 and byte != 83 and byte != 115
+            return none
+        letters = letters + 1
+        if letters > 16
+            return none
+    if letters < 5
+        return none
+    command = text
+        .trim;
+        .trim.end; ';'
+        .trim.end;
+        .case-fold;
+    start = mysql-control-prefix; command, 'transaction'
+    if start != none
+        if start == 'start'
+            return 'START TRANSACTION'
+    work = mysql-control-prefix; command, 'work'
+    if work != none
+        command = work
+    switch command
+        case 'begin'
+            return 'BEGIN'
+        case 'commit'
+            return 'COMMIT'
+        case 'rollback'
+            return 'ROLLBACK'
+    return none
 
+# Raw SQL construction and execution against a borrowed MySQL connection
+# are not available together in the projection. Retire when the projected
+# session can execute through the simple protocol.
 private async function mysql-run-control bool; native mutable ref mysql-connection, command native-sql
     completed bool = rust
         ::sqlx::raw_sql(command).execute(&mut *native).await.is_ok()
     return completed
 
-# MariaDB exposes actual transaction state in a session variable. On Oracle
-# MySQL, reassigning the current GTID tracking mode is a no-op when idle and
-# rejected inside an active transaction, including with autocommit disabled.
+# Detect MariaDB over the simple protocol: its session variable is absent on
+# Oracle MySQL (error 1193). This needs raw execution and the native error
+# number; retire it once transaction status no longer needs a server-specific
+# probe, or when both operations are projected.
 private async function mysql-mariadb-state bool; native mutable ref mysql-connection
     probe bool|none = rust
         use ::sqlx::SqlSafeStr as _;
@@ -64,6 +97,10 @@ private async function mysql-mariadb-state bool; native mutable ref mysql-connec
         return probe
     throw mysql-failure; 'connect'
 
+# MariaDB reports actual transaction state. Oracle MySQL rejects a no-op
+# assignment to the current GTID tracking mode only inside a transaction,
+# including with autocommit disabled. Rust bridges the raw protocol and
+# numeric server error; retire when SQLx exposes its server-status flags.
 private async function mysql-transaction-state bool; native mutable ref mysql-connection, mariadb bool
     state int32 = rust
         use ::sqlx::SqlSafeStr as _;
@@ -95,6 +132,7 @@ private function mysql-statement-sql native-sql; prepared ref mysql-statement
 
 # The projection exposes the borrowed left (type-list) variant only. MySQL
 # supplies the scalar count in the right variant of SQLx's parameter metadata.
+# Retire this bridge when projection exposes that scalar variant.
 private function mysql-parameter-count int64; prepared ref mysql-statement
     count int64 = rust
         match ::sqlx::Statement::parameters(&*prepared) {
@@ -105,9 +143,6 @@ private function mysql-parameter-count int64; prepared ref mysql-statement
 
 private function mysql-column-name string; column ref mysql-column
     return column.name;
-
-private function mysql-columns list of string; prepared ref mysql-statement
-    return (prepared.columns;).map_collect; mysql-column-name
 
 private function mysql-row-columns list of string; record ref mysql-row
     return (record.columns;).map_collect; mysql-column-name
@@ -123,36 +158,65 @@ private function mysql-read-value database-value; record ref mysql-row, index in
     catch native-sqlx-error
         throw database-error; 'conversion', 'read-value', 'MySQL value could not be decoded', '', 'mysql'
 
+# A character collation ending in _bin can make TypeInfo::name report
+# a binary type (including MariaDB JSON). SQLx's string compatibility
+# distinguishes that from the binary character set, but is not projected.
+# Retire when the projection exposes string compatibility or collation.
+private function mysql-has-text-collation bool; value ref mysql-value
+    compatible bool = rust
+        <str as ::sqlx::Type<::sqlx::mysql::MySql>>::compatible(
+            &::sqlx::Value::type_info(&*value),
+        )
+    return compatible
+
 private function mysql-decode-value database-value; value mysql-value
     if value.is_null;
         return null-value;
     kind = (value.type_info;).name;
     switch kind
         case 'BOOLEAN'
-            boolean bool = value.try_decode;
-            return bool-value; boolean
+            # SQLx narrows bool through i8; signed and unsigned TINYINT(1)
+            # both use BOOLEAN metadata. Only zero vs. nonzero matters.
+            boolean-integer int64 = value.try_decode_unchecked;
+            return bool-value; boolean-integer != 0
         case 'TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'BIGINT'
             integer int64 = value.try_decode;
             return integer-value; integer
-        case 'TINYINT UNSIGNED', 'SMALLINT UNSIGNED', 'MEDIUMINT UNSIGNED', 'INT UNSIGNED', 'BIGINT UNSIGNED', 'YEAR', 'BIT'
+        case 'TINYINT UNSIGNED', 'SMALLINT UNSIGNED', 'MEDIUMINT UNSIGNED', 'INT UNSIGNED', 'BIGINT UNSIGNED', 'YEAR'
             unsigned uint64 = value.try_decode;
-            signed = unsigned.coerce.checked; int64
-            if signed != none
-                return integer-value; signed
-            throw database-error; 'conversion', 'read-value', 'unsigned MySQL value is outside the supported integer range', '', 'mysql'
+            return mysql-unsigned-value; unsigned
+        case 'BIT'
+            # SQLx's u64 decoder handles big-endian BIT bytes, but its type
+            # check also expects the UNSIGNED flag, which is not guaranteed.
+            bits uint64 = value.try_decode_unchecked;
+            return mysql-unsigned-value; bits
         case 'FLOAT'
             narrow float32 = value.try_decode;
             return real-value; narrow
         case 'DOUBLE'
             real float64 = value.try_decode;
             return real-value; real
+        case 'JSON'
+            # Native JSON arrives as UTF-8 text despite its distinct type
+            # metadata. Decode as text without parsing or reserializing it.
+            json-text string = value.try_decode_unchecked;
+            return text-value; json-text
         case 'CHAR', 'VARCHAR', 'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'ENUM'
             text string = value.try_decode;
             return text-value; text
         case 'BINARY', 'VARBINARY', 'TINYBLOB', 'BLOB', 'MEDIUMBLOB', 'LONGBLOB'
+            if mysql-has-text-collation; value
+                text string = value.try_decode;
+                return text-value; text
             data bytes = value.try_decode;
             return bytes-value; data
     throw database-error; 'conversion', 'read-value', 'unsupported MySQL value type', '', 'mysql'
+
+private function mysql-unsigned-value database-value; value uint64
+    signed = value.coerce.checked; int64
+    if signed != none
+        return integer-value; signed
+    throw database-error; 'conversion', 'read-value', 'unsigned MySQL value is outside the supported integer range', '', 'mysql'
 
 private function mysql-decode-row row; record ref mysql-row, columns list of string
     cells list of database-value = list;

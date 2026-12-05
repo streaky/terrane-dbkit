@@ -4,6 +4,31 @@ from /core/encodings import utf8
 from /core/errors import throwable
 from /core/testing import assert-equal-bool, assert-equal-int, assert-equal-string
 
+function test-mysql-literal-control-canonicalizes-complete-commands throws throwable;
+    source = "\t BeGiN\tWORK ;\r\n"
+    begin-command = mysql-literal-control; source
+    assert-equal-bool; begin-command != none, true
+    if begin-command != none
+        assert-equal-string; begin-command, 'BEGIN'
+    source = "sTaRt \n\t TrAnSaCtIoN"
+    start-command = mysql-literal-control; source
+    assert-equal-bool; start-command != none, true
+    if start-command != none
+        assert-equal-string; start-command, 'START TRANSACTION'
+
+private function assert-not-mysql-control throws throwable; source string
+    assert-equal-bool; (mysql-literal-control; source) == none, true
+
+function test-mysql-literal-control-leaves-other-sql-to-preparation throws throwable;
+    assert-not-mysql-control; 'COMMIT; ROLLBACK'
+    assert-not-mysql-control; 'ROLLBACK;;'
+    assert-not-mysql-control; 'COMMIT /* comment */'
+    assert-not-mysql-control; 'BEGINWORK'
+    assert-not-mysql-control; 'START'
+    assert-not-mysql-control; 'ſTART TRANSACTION'
+    assert-not-mysql-control; "COMMIT\u{A0}"
+    assert-not-mysql-control; "COMMIT\0"
+
 function test-mysql-parameters-preserve-order-and-native-syntax throws throwable;
     plan = compile-sql; 'SELECT @counter := :first, @@sql_mode, café$column, :_second2, :first', 'mysql'
     assert-equal-string; plan.sql, 'SELECT @counter := ?, @@sql_mode, café$column, ?, ?'
@@ -28,6 +53,8 @@ function test-mysql-comments-use-server-boundaries throws throwable;
     assert-equal-string; plan.names[1], 'next'
     trailing = compile-sql; 'SELECT 1; -- comment without LF', 'mysql'
     assert-equal-string; trailing.sql, 'SELECT 1; -- comment without LF'
+    bare = compile-sql; 'SELECT :x; --', 'mysql'
+    assert-equal-string; bare.sql, 'SELECT ?; --'
 
 function assert-mysql-sql-rejected throws throwable; code string, source string
     rejected = false
@@ -46,6 +73,7 @@ function test-mysql-rejects-invalid-parameters-and-trailing-statements throws th
     assert-mysql-sql-rejected; 'sql-syntax', 'SELECT :'
     assert-mysql-sql-rejected; 'multiple-statements', 'SELECT :value; SELECT 2'
     assert-mysql-sql-rejected; 'multiple-statements', 'SELECT 1; --not_a_comment'
+    assert-mysql-sql-rejected; 'multiple-statements', 'SELECT 1; -'
     assert-mysql-sql-rejected; 'multiple-statements', "SELECT 1; # ignored\n;"
 
 function test-mysql-rejects-unterminated-and-executable-regions throws throwable;

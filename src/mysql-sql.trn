@@ -47,8 +47,10 @@ private function mysql-after-block-comment int throws database-error; input ref 
     throw instance database-error; 'sql-syntax', 'prepare', 'unterminated SQL comment', '', 'mysql'
 
 private function mysql-dash-comment bool; input ref bytes, index int
-    if index + 2 >= input.length or input[index + 1] != 45
+    if index + 1 >= input.length or input[index + 1] != 45
         return false
+    if index + 2 == input.length
+        return true
     byte = input[index + 2]
     return byte <= 32 or byte == 127
 

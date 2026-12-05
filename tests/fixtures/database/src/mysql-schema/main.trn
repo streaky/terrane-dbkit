@@ -1,0 +1,60 @@
+namespace app/mysql-schema
+
+from /core/collections import range
+from /streaky/dbkit import config, connect, integer-value, statement
+from /app/assertions import scenario-failure, assert-equal-int, assert-equal-string, assert-equal-bool
+
+private async function prepare-count int; status shared ref statement
+    rows = await status.query;
+    record = rows.fetch;
+    if record != none
+        digits = (record.get; 1).as-text;
+        if digits.length == 0
+            throw scenario-failure
+        count int = 0
+        for digit in digits.bytes
+            if digit < 48 or digit > 57
+                throw scenario-failure
+            decimal int = digit - 48
+            count = count * 10 + decimal
+        return count
+    throw scenario-failure
+
+public async function mysql-schema-cache-scenario; dsn string
+    database = await connect; (instance config; 'mysql', dsn)
+    try
+        await database.execute; 'DROP TABLE IF EXISTS dbkit_mysql_schema_cache'
+        await database.execute; 'CREATE TABLE dbkit_mysql_schema_cache (id INT PRIMARY KEY) ENGINE=InnoDB'
+        await database.execute; 'INSERT INTO dbkit_mysql_schema_cache VALUES (1)'
+        empty = await database.prepare; 'SELECT * FROM dbkit_mysql_schema_cache WHERE id = :id'
+        empty.bind; 'id', (integer-value; 2)
+        before = await empty.query;
+        assert-equal-int; before.columns.length, 1
+        assert-equal-string; before.columns[0], 'id'
+        assert-equal-bool; (before.fetch;) == none, true
+
+        await database.execute; 'ALTER TABLE dbkit_mysql_schema_cache ADD COLUMN added INT'
+        after = await empty.query;
+        assert-equal-int; after.columns.length, 2
+        assert-equal-string; after.columns[0], 'id'
+        assert-equal-string; after.columns[1], 'added'
+        assert-equal-bool; (after.fetch;) == none, true
+
+        stable = await database.prepare; 'SELECT 17 AS cached_value'
+        status = await database.prepare; 'SHOW SESSION STATUS LIKE \'Com_stmt_prepare\''
+        baseline = await prepare-count; status
+        for attempt in (range; 0, 3)
+            await empty.query;
+            rows = await stable.query;
+            record = rows.fetch;
+            if record != none
+                assert-equal-int; ((record.get; 0).as-integer;), 17
+            else
+                throw scenario-failure
+        current = await prepare-count; status
+        # The empty executions may each describe once; neither warmed peer
+        # should need another prepare. This session-local counter excludes DDL.
+        assert-equal-bool; current - baseline <= 3, true
+    finally
+        await database.close;
+    print; 'mysql-schema-cache=true'

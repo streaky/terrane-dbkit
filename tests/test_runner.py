@@ -22,27 +22,43 @@ import time
 
 root = Path(os.environ['RUNNER_PROBE'])
 name = Path(sys.argv[0]).name
+backend = 'postgres'
 if name == 'docker':
     phase = next((part for part in ('down', 'up', 'port') if part in sys.argv), 'reset')
+    if any('compose.mysql.yaml' in part or '/.state/mysql:/data' in part for part in sys.argv):
+        backend = 'mysql'
+        phase = 'mysql-' + phase
 else:
-    phase = 'compiler' if name == 'compiler' else 'suite'
+    if name == 'test_mysql.py':
+        backend = 'mysql'
+        phase = 'mysql-suite'
+    else:
+        phase = 'compiler' if name == 'compiler' else 'suite'
 with (root / 'events').open('a') as output:
     output.write(phase + '\n')
-if phase == 'reset':
-    state = root / 'package/tests/.state/postgres'
+state = root / 'package' / 'tests' / '.state' / backend
+if phase in ('reset', 'mysql-reset'):
     for item in state.iterdir():
         if item.is_dir():
             import shutil
             shutil.rmtree(item)
         else:
             item.unlink()
-if phase == 'up':
-    if (root / 'package/tests/.state/postgres/inspection').exists():
+if phase in ('up', 'mysql-up'):
+    if (state / 'inspection').exists():
         raise SystemExit('reset did not precede up')
 if phase == 'suite':
-    (root / 'package/tests/.state/postgres/inspection').write_text('generated')
+    if name == 'test_postgres.py' and os.environ.get('DBKIT_POSTGRES_DSN') != 'postgres://dbkit_test:dbkit_test@127.0.0.1:5432/dbkit_test':
+        raise SystemExit('incorrect PostgreSQL DSN')
+    (state / 'inspection').write_text('generated')
     if os.environ.get('FAIL_SUITE'):
         sys.exit(19)
+if phase == 'mysql-suite':
+    if os.environ.get('DBKIT_MYSQL_DSN') != 'mysql://dbkit_test:dbkit_test@127.0.0.1:43306/dbkit_test':
+        raise SystemExit('incorrect MySQL DSN')
+    (state / 'inspection').write_text('generated')
+if phase == 'mysql-up' and os.environ.get('FAIL_MYSQL_START'):
+    sys.exit(23)
 if phase == 'down' and os.environ.get('BLOCK_CLEANUP') and 'up' in (root / 'events').read_text().splitlines():
     (root / 'cleanup-ready').write_text(str(os.getpid()))
     while not (root / 'cleanup-release').exists():
@@ -71,6 +87,10 @@ if phase == os.environ.get('BLOCK_PHASE'):
         time.sleep(1)
 if phase == 'port':
     print('127.0.0.1:5432')
+if phase == 'mysql-port':
+    if sys.argv[-2:] != ['mysql', '3306']:
+        raise SystemExit('incorrect MySQL port lookup')
+    print('127.0.0.1:43306')
 if phase == 'compiler':
     sys.exit(int(os.environ.get('COMPILER_EXIT', '0')))
 '''
@@ -110,7 +130,8 @@ class RunnerLifecycle(unittest.TestCase):
         for name in ('run_tests.sh', 'run_owned.py'):
             shutil.copy2(TESTS / name, self.tests / name)
         for path in (self.root / 'bin/docker', self.root / 'compiler',
-                     self.tests / 'test_database.py', self.tests / 'test_postgres.py'):
+                     self.tests / 'test_database.py', self.tests / 'test_postgres.py',
+                     self.tests / 'test_mysql.py'):
             path.write_text(STANDIN)
             path.chmod(0o755)
         (self.root / 'descendant.py').write_text(DESCENDANT)
@@ -126,18 +147,24 @@ class RunnerLifecycle(unittest.TestCase):
         for environment, expected in (({}, 0), ({'FAIL_SUITE': '1'}, 19)):
             with self.subTest(environment=environment):
                 (self.root / 'events').unlink(missing_ok=True)
-                state = self.tests / '.state/postgres'
-                state.mkdir(parents=True, exist_ok=True)
-                sentinel = state / 'inspection'
-                sentinel.write_text('pre-run')
+                states = [self.tests / '.state' / backend for backend in ('postgres', 'mysql')]
+                for state in states:
+                    state.mkdir(parents=True, exist_ok=True)
+                    (state / 'inspection').write_text('pre-run')
                 result = subprocess.run(self.command, env=dict(self.environment, **environment),
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stderr)
-                self.assertEqual((state / 'inspection').read_text(), 'generated')
+                self.assertEqual((states[0] / 'inspection').read_text(), 'generated')
                 events = self.events()
                 self.assertLess(events.index('reset'), events.index('up'))
-                self.assertLess(events.index('suite'), len(events) - 1)
-                self.assertNotIn('reset', events[events.index('suite') + 1:])
+                self.assertLess(events.index('mysql-reset'), events.index('mysql-up'))
+                self.assertEqual(events[-2:], ['mysql-down', 'down'])
+                if expected:
+                    self.assertFalse((states[1] / 'inspection').exists())
+                    self.assertEqual(events[-3], 'suite')
+                else:
+                    self.assertEqual((states[1] / 'inspection').read_text(), 'generated')
+                    self.assertEqual(events[-3], 'mysql-suite')
 
     def test_failed_initial_stop_prevents_reset(self):
         result = subprocess.run(self.command, env=dict(self.environment, FAIL_STOP='1'),
@@ -145,6 +172,31 @@ class RunnerLifecycle(unittest.TestCase):
         self.assertEqual(result.returncode, 11, result.stderr)
         self.assertNotIn('reset', self.events())
         self.assertNotIn('up', self.events())
+
+    def test_server_only_leaves_other_database_untouched(self):
+        for selected, other, expected in (
+            ('mysql', 'postgres', [
+                'mysql-down', 'mysql-reset', 'mysql-up', 'mysql-port', 'mysql-suite', 'mysql-down',
+            ]),
+            ('postgres', 'mysql', ['down', 'reset', 'up', 'port', 'suite', 'down']),
+        ):
+            with self.subTest(selected=selected):
+                (self.root / 'events').unlink(missing_ok=True)
+                state = self.tests / '.state' / other
+                state.mkdir(parents=True, exist_ok=True)
+                sentinel = state / 'inspection'
+                sentinel.write_text('preserved')
+                result = subprocess.run([*self.command, f'--{selected}-only'], env=self.environment,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(sentinel.read_text(), 'preserved')
+                self.assertEqual(self.events(), expected)
+
+    def test_failed_mysql_start_cleans_up_both_projects(self):
+        result = subprocess.run(self.command, env=dict(self.environment, FAIL_MYSQL_START='1'),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(self.events()[-3:], ['mysql-up', 'mysql-down', 'down'])
 
     def test_pid_signals_reap_descendants_before_cleanup_and_unlock(self):
         for phase in ('compiler', 'port'):
@@ -170,7 +222,10 @@ class RunnerLifecycle(unittest.TestCase):
                         events = self.events()
                         self.assertIn('lock-held', events)
                         self.assertNotIn('lock-released-early', events)
-                        self.assertEqual(events[-2:], ['descendant-finished', 'down'])
+                        expected_tail = ['descendant-finished', 'down']
+                        if phase == 'compiler':
+                            expected_tail.insert(1, 'mysql-down')
+                        self.assertEqual(events[-len(expected_tail):], expected_tail)
                         with self.assertRaises(ProcessLookupError):
                             os.kill(descendant, 0)
                         with (self.tests / '.state/postgres-test.lock').open('w') as lock:

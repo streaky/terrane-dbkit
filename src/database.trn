@@ -16,6 +16,10 @@ from /deps/sqlx-postgres import
     PgStatement as postgres-statement, PgArguments as postgres-arguments,
     PgRow as postgres-row, PgTypeInfo as postgres-type-info,
     PgQueryResult as postgres-query-result
+from /deps/sqlx-mysql import
+    MySqlConnection as mysql-connection, MySqlStatement as mysql-statement,
+    MySqlArguments as mysql-arguments, MySqlRow as mysql-row,
+    MySqlTypeInfo as mysql-type-info, MySqlQueryResult as mysql-query-result
 
 public class config
     driver string = 'sqlite'
@@ -26,7 +30,7 @@ public class config
         this.database = database
 
 public function available-drivers list of string;
-    return list; 'sqlite', 'postgres'
+    return list; 'sqlite', 'postgres', 'mysql'
 
 private function database-failure database-error; operation string
     return instance database-error; 'database', operation, 'SQLite operation failed'
@@ -136,14 +140,15 @@ private function bind-native; arguments mutable ref native-arguments, value data
             throw database-error; 'conversion', 'bind', 'unsupported database value kind'
 
 # Owned SQLx statement metadata is connection-bound by the public wrapper.
-# Non-persistent execution avoids SQLx 0.9 stale-schema column metadata.
 private class statement-slot
     native native-statement|none = none
     private postgres postgres-statement|none = none
+    private mysql mysql-statement|none = none
 
-    function construct; native native-statement|none = none, postgres postgres-statement|none = none
+    function construct; native native-statement|none = none, postgres postgres-statement|none = none, mysql mysql-statement|none = none
         this.native = move native
         this.postgres = move postgres
+        this.mysql = move mysql
 
     # Lease invariant: the active operation takes a populated slot only once.
     mutable function take native-statement;
@@ -158,15 +163,27 @@ private class statement-slot
             return move value
         throw database-error; 'statement-closed', 'statement', 'statement is closed', '', 'postgres'
 
+    mutable function take-mysql mysql-statement;
+        value = move this.mysql
+        if value != none
+            return move value
+        throw database-error; 'statement-closed', 'statement', 'statement is closed', '', 'mysql'
+
     mutable function put; value native-statement
         this.native = move value
 
     mutable function put-postgres; value postgres-statement
         this.postgres = move value
 
+    mutable function put-mysql; value mysql-statement
+        this.mysql = move value
+
 private class database-driver
     private native native-connection|none = none
     private postgres postgres-connection|none = none
+    private mysql mysql-connection|none = none
+    private mariadb-state bool = false
+    private mysql-wire-active bool = false
     private kind string = 'sqlite'
     private transaction-failed bool = false
     private statements map of int, statement-slot
@@ -175,14 +192,18 @@ private class database-driver
     private transaction bool = false
     private transaction-known bool = true
 
-    function construct; native native-connection|none = none, postgres postgres-connection|none = none
+    function construct; native native-connection|none = none, postgres postgres-connection|none = none, mysql mysql-connection|none = none, mariadb-state bool = false
         if postgres != none
             this.kind = 'postgres'
+        if mysql != none
+            this.kind = 'mysql'
         this.native = move native
         this.postgres = move postgres
+        this.mysql = move mysql
+        this.mariadb-state = mariadb-state
 
     function is-open bool;
-        return this.busy or this.native != none or this.postgres != none
+        return this.busy or this.native != none or this.postgres != none or this.mysql != none
 
     private mutable function acquire native-connection; operation string
         if this.busy
@@ -228,6 +249,48 @@ private class database-driver
         catch throwable
             this.transaction-known = false
 
+    private mutable function acquire-mysql mysql-connection; operation string
+        if this.busy
+            throw this.failure; 'connection-busy', operation, 'connection already has an active operation'
+        native = move this.mysql
+        if native != none
+            this.busy = true
+            return move native
+        throw this.failure; 'connection-closed', operation, 'connection is closed'
+
+    private mutable function restore-mysql; native mysql-connection
+        # SQLx's MySQL packet reads are not cancellation-safe. Never return
+        # a connection after interrupting a native operation or failed probe.
+        if this.mysql-wire-active
+            this.finish-close;
+            return
+        this.mysql = move native
+        this.busy = false
+
+    private mutable async function refresh-mysql; native mutable ref mysql-connection
+        this.mysql-wire-active = true
+        this.transaction = await mysql-transaction-state; native, this.mariadb-state
+        this.mysql-wire-active = false
+
+    private mutable async function recover-mysql-state; native mutable ref mysql-connection
+        try
+            await this.refresh-mysql; native
+        catch throwable
+            # Leave the wire marked unsafe so lease restoration retires it.
+            return
+
+    private mutable async function prepare-mysql-native mysql-statement; native mutable ref mysql-connection, sql native-sql, operation string, fresh bool = false
+        this.mysql-wire-active = true
+        try
+            if fresh
+                await native.clear_cached_statements;
+            types list of mysql-type-info = list;
+            prepared mysql-statement = await native.prepare_with; sql, types
+            this.mysql-wire-active = false
+            return move prepared
+        catch throwable
+            await this.recover-mysql-state; native
+            throw mysql-failure; operation
 
     private mutable function register int; slot statement-slot
         this.next-id = this.next-id + 1
@@ -250,6 +313,12 @@ private class database-driver
         catch missing-key
             throw database-error; 'statement-closed', 'statement', 'statement is closed', '', 'postgres'
 
+    private mutable function take-mysql-statement mysql-statement; id int
+        try
+            return (mutable ref this.statements[id]).take-mysql;
+        catch missing-key
+            throw this.failure; 'statement-closed', 'statement', 'statement is closed'
+
     # A close can remove the empty slot while an operation owns its statement.
     # Restore only to an existing slot; never recreate a closed one.
     # Close/cancellation tests cover public behavior; registry non-reinsertion is checked by inspection.
@@ -265,9 +334,17 @@ private class database-driver
         catch missing-key
             return
 
+    private mutable function restore-mysql-statement; id int, value mysql-statement
+        try
+            (mutable ref this.statements[id]).put-mysql; move value
+        catch missing-key
+            return
+
     mutable async function prepare shared ref statement; owner shared ref database-driver, source string
         if this.kind == 'postgres'
             return await this.prepare-postgres; owner, source
+        if this.kind == 'mysql'
+            return await this.prepare-mysql; owner, source
         plan = compile-sql; source
         native = this.acquire; 'prepare'
         try
@@ -295,6 +372,10 @@ private class database-driver
             this.restore; move native
 
     mutable async function execute execution-result; owner shared ref database-driver, source string
+        if this.kind == 'mysql'
+            command = mysql-literal-control; source
+            if command != none
+                return await this.execute-mysql-control; command
         prepared = await this.prepare; owner, source
         try
             return await prepared.execute;
@@ -328,6 +409,19 @@ private class database-driver
         finally
             this.restore-postgres; move native
 
+    private mutable async function prepare-mysql shared ref statement; owner shared ref database-driver, source string
+        plan = compile-sql; source, 'mysql'
+        native = this.acquire-mysql; 'prepare'
+        try
+            sql = checked-sql; plan.sql
+            prepared = await this.prepare-mysql-native; native, sql, 'prepare'
+            if (mysql-parameter-count; prepared) != plan.names.length
+                throw this.failure; 'sql-syntax', 'prepare', 'MySQL parameter positions do not match the SQL plan'
+            id = this.register; (instance statement-slot; none, none, move prepared)
+            return shared ref (instance statement; owner, id, plan.names)
+        finally
+            this.restore-mysql; move native
+
     private mutable async function control-postgres; text string, operation string
         native = this.acquire-postgres; operation
         try
@@ -355,6 +449,34 @@ private class database-driver
         finally
             this.restore-postgres; move native
 
+    private mutable async function send-mysql-control; native mutable ref mysql-connection, text string, operation string
+        sql = checked-sql; text
+        this.mysql-wire-active = true
+        if not (await mysql-run-control; native, sql)
+            await this.recover-mysql-state; native
+            throw mysql-failure; operation
+        await this.refresh-mysql; native
+
+    private mutable async function execute-mysql-control execution-result; command string
+        native = this.acquire-mysql; 'execute'
+        try
+            await this.send-mysql-control; native, command, 'execute'
+            return instance execution-result; 0
+        finally
+            this.restore-mysql; move native
+
+    private mutable async function control-mysql; text string, operation string
+        native = this.acquire-mysql; operation
+        try
+            await this.refresh-mysql; native
+            if operation == 'begin' and this.transaction
+                throw this.failure; 'transaction-active', operation, 'nested transactions are not supported'
+            if operation != 'begin' and not this.transaction
+                throw this.failure; 'no-transaction', operation, 'connection has no active transaction'
+            await this.send-mysql-control; native, text, operation
+        finally
+            this.restore-mysql; move native
+
     mutable async function begin;
         await this.control; 'BEGIN', 'begin'
 
@@ -365,13 +487,18 @@ private class database-driver
         await this.control; 'ROLLBACK', 'rollback'
 
     function in-transaction bool;
-        if this.busy or not this.transaction-known
+        if this.busy
+            throw this.failure; 'transaction-state-unknown', 'in-transaction', 'connection already has an active operation'
+        if not this.transaction-known
             throw this.failure; 'transaction-state-unknown', 'in-transaction', 'refresh with a database operation after cancellation'
         return this.transaction
 
     private mutable async function control; text string, operation string
         if this.kind == 'postgres'
             await this.control-postgres; text, operation
+            return
+        if this.kind == 'mysql'
+            await this.control-mysql; text, operation
             return
         native = this.acquire; operation
         try
@@ -408,6 +535,15 @@ private class database-driver
             finally
                 this.finish-close;
             return
+        if this.kind == 'mysql'
+            mysql-native = this.acquire-mysql; 'close'
+            try
+                await mysql-native.close;
+            catch throwable
+                throw mysql-failure; 'close'
+            finally
+                this.finish-close;
+            return
         native = this.acquire; 'close'
         try
             await native.close;
@@ -420,6 +556,8 @@ private class database-driver
         this.statements = map;
         this.native = none
         this.postgres = none
+        this.mysql = none
+        this.mysql-wire-active = false
         this.transaction-failed = false
         this.busy = false
         this.transaction = false
@@ -513,6 +651,8 @@ public class statement
     mutable async function execute execution-result;
         if this.owner.kind == 'postgres'
             return await this.execute-postgres;
+        if this.owner.kind == 'mysql'
+            return await this.execute-mysql;
         arguments = this.parameters;
         owner = this.owner
         native = owner.acquire; 'execute'
@@ -547,6 +687,8 @@ public class statement
     mutable async function query result-set;
         if this.owner.kind == 'postgres'
             return await this.query-postgres;
+        if this.owner.kind == 'mysql'
+            return await this.query-mysql;
         arguments = this.parameters;
         owner = this.owner
         native = owner.acquire; 'query'
@@ -674,6 +816,90 @@ public class statement
         finally
             owner.restore-postgres; move native
 
+    private function parameters-mysql mysql-arguments;
+        result = mysql-arguments::default;
+        try
+            for name in this.names
+                value = this.bindings.get.checked; name
+                if value != none
+                    mysql-bind; result, value
+                else
+                    throw this.owner.failure; 'missing-parameter', 'execute', 'a named parameter has no binding'
+        catch database-error as failure
+            throw failure
+        catch throwable
+            throw mysql-failure; 'bind'
+        return move result
+
+    private function check-mysql; operation string
+        if this.closed
+            throw this.owner.failure; 'statement-closed', operation, 'statement is closed'
+        if not (this.owner.is-open;)
+            throw this.owner.failure; 'connection-closed', operation, 'connection is closed'
+
+    private mutable async function execute-mysql execution-result;
+        this.check-mysql; 'execute'
+        owner = this.owner
+        native = owner.acquire-mysql; 'execute'
+        try
+            prepared = owner.take-mysql-statement; this.id
+            try
+                arguments = this.parameters-mysql;
+                sql = mysql-statement-sql; prepared
+                owner.mysql-wire-active = true
+                result mysql-query-result = await native-query; sql, move arguments
+                    .execute; native
+                await owner.refresh-mysql; native
+                affected = result.rows_affected;
+                checked = affected.coerce.checked; int64
+                if checked != none
+                    return instance execution-result; checked
+                throw owner.failure; 'conversion', 'execute', 'affected row count is outside the supported integer range'
+            catch database-error as failure
+                throw failure
+            catch throwable
+                await owner.recover-mysql-state; native
+                throw mysql-failure; 'execute'
+            finally
+                owner.restore-mysql-statement; this.id, move prepared
+        finally
+            owner.restore-mysql; move native
+
+    private mutable async function query-mysql result-set;
+        this.check-mysql; 'query'
+        owner = this.owner
+        native = owner.acquire-mysql; 'query'
+        try
+            prepared = owner.take-mysql-statement; this.id
+            try
+                arguments = this.parameters-mysql;
+                sql = mysql-statement-sql; prepared
+                owner.mysql-wire-active = true
+                native-records list of mysql-row = await native-query; sql, move arguments
+                    .fetch_all; native
+                await owner.refresh-mysql; native
+                records list of row = list;
+                if native-records.length == 0
+                    current = await owner.prepare-mysql-native; native, (mysql-statement-sql; prepared), 'query', true
+                    return instance result-set; (mysql-columns; current), records
+                columns list of string = list;
+                first-row bool = true
+                for record in ref native-records
+                    if first-row
+                        columns = mysql-row-columns; record
+                        first-row = false
+                    records.append; (mysql-decode-row; record, columns)
+                return instance result-set; columns, records
+            catch database-error as failure
+                throw failure
+            catch throwable
+                await owner.recover-mysql-state; native
+                throw mysql-failure; 'query'
+            finally
+                owner.restore-mysql-statement; this.id, move prepared
+        finally
+            owner.restore-mysql; move native
+
     mutable function close;
         if this.closed
             return
@@ -684,18 +910,22 @@ public class statement
         this.close;
 
 public async function connect shared ref connection; settings config
-    if settings.driver == 'mysql'
-        throw database-error; 'driver-unavailable', 'connect', 'requested driver is not included in this build', '', settings.driver
-    if settings.driver != 'sqlite' and settings.driver != 'postgres'
+    if settings.driver != 'sqlite' and settings.driver != 'postgres' and settings.driver != 'mysql'
         throw database-error; 'unknown-driver', 'connect', 'unknown database driver', '', settings.driver
     if settings.database == ''
-        throw database-error; 'configuration', 'connect', 'database path or PostgreSQL DSN must not be empty', '', settings.driver
+        throw database-error; 'configuration', 'connect', 'database path or connection URL must not be empty', '', settings.driver
     try
         if settings.driver == 'postgres'
             postgres-settings = postgres-options::from_str; settings.database
             postgres-native postgres-connection = await postgres-settings.connect;
             postgres-driver = shared ref (instance database-driver; none, move postgres-native)
             return shared ref (instance connection; postgres-driver)
+        if settings.driver == 'mysql'
+            mysql-settings = mysql-connect-options; settings.database
+            mysql-native mysql-connection = await mysql-settings.connect;
+            mariadb-state = await mysql-mariadb-state; mysql-native
+            mysql-driver = shared ref (instance database-driver; none, none, move mysql-native, mariadb-state)
+            return shared ref (instance connection; mysql-driver)
         options = native-options::new;
         options = options.filename; settings.database
         options = options.create_if_missing; true
@@ -707,4 +937,6 @@ public async function connect shared ref connection; settings config
     catch throwable
         if settings.driver == 'postgres'
             throw postgres-failure; 'connect'
+        if settings.driver == 'mysql'
+            throw mysql-failure; 'connect'
         throw database-failure; 'connect'

@@ -73,7 +73,7 @@ private function postgres-value-kind string; value ref postgres-value
     return (value.type_info;).name;
 
 private function postgres-cell database-value; value database-value
-    value.postgres-origin = true
+    value.origin = value-origin::postgres
     return move value
 
 private function postgres-decode-value database-value; value postgres-value
@@ -118,7 +118,7 @@ private function postgres-decode-row row; record ref postgres-row, columns list 
             throw database-error; 'column-not-found', 'read-value', 'column index is unavailable', '', 'postgres'
         index = index + 1
     result = instance row; columns, cells
-    result.postgres-origin = true
+    result.origin = value-origin::postgres
     return move result
 
 # Encode SQL NULL with the parameter's server-described type, including custom

@@ -1,0 +1,62 @@
+namespace streaky/dbkit
+
+from /core/encodings import utf8
+from /core/errors import throwable
+from /core/testing import assert-equal-bool, assert-equal-int, assert-equal-string
+
+function test-mysql-parameters-preserve-order-and-native-syntax throws throwable;
+    plan = compile-sql; 'SELECT @counter := :first, @@sql_mode, café$column, :_second2, :first', 'mysql'
+    assert-equal-string; plan.sql, 'SELECT @counter := ?, @@sql_mode, café$column, ?, ?'
+    assert-equal-int; plan.names.length, 3
+    assert-equal-string; plan.names[0], 'first'
+    assert-equal-string; plan.names[1], '_second2'
+    assert-equal-string; plan.names[2], 'first'
+
+function test-mysql-quoted-regions-preserve-escapes throws throwable;
+    source = "SELECT 'it\\'s :literal; ?', 'a''b:single', \"a\\\"b:double\", \"a\"\"b:double\", `a``:identifier; ?`, `backslash\\`, :actual"
+    plan = compile-sql; source, 'mysql'
+    assert-equal-string; plan.sql, "SELECT 'it\\'s :literal; ?', 'a''b:single', \"a\\\"b:double\", \"a\"\"b:double\", `a``:identifier; ?`, `backslash\\`, ?"
+    assert-equal-int; plan.names.length, 1
+    assert-equal-string; plan.names[0], 'actual'
+
+function test-mysql-comments-use-server-boundaries throws throwable;
+    source = "SELECT 1--:delta, # :hash ; ?\r :still_hash\n :next /* :block /* :non_nested */; --\t:dash ; ?\n # :eof"
+    plan = compile-sql; source, 'mysql'
+    assert-equal-string; plan.sql, "SELECT 1--?, # :hash ; ?\r :still_hash\n ? /* :block /* :non_nested */; --\t:dash ; ?\n # :eof"
+    assert-equal-int; plan.names.length, 2
+    assert-equal-string; plan.names[0], 'delta'
+    assert-equal-string; plan.names[1], 'next'
+    trailing = compile-sql; 'SELECT 1; -- comment without LF', 'mysql'
+    assert-equal-string; trailing.sql, 'SELECT 1; -- comment without LF'
+
+function assert-mysql-sql-rejected throws throwable; code string, source string
+    rejected = false
+    try
+        compile-sql; source, 'mysql'
+    catch database-error as failure
+        details = error-details; failure
+        assert-equal-string; details.code, code
+        assert-equal-string; details.driver, 'mysql'
+        rejected = true
+    assert-equal-bool; rejected, true
+
+function test-mysql-rejects-invalid-parameters-and-trailing-statements throws throwable;
+    assert-mysql-sql-rejected; 'parameter-style', 'SELECT ?, :named'
+    assert-mysql-sql-rejected; 'sql-syntax', 'SELECT :9name'
+    assert-mysql-sql-rejected; 'sql-syntax', 'SELECT :'
+    assert-mysql-sql-rejected; 'multiple-statements', 'SELECT :value; SELECT 2'
+    assert-mysql-sql-rejected; 'multiple-statements', 'SELECT 1; --not_a_comment'
+    assert-mysql-sql-rejected; 'multiple-statements', "SELECT 1; # ignored\n;"
+
+function test-mysql-rejects-unterminated-and-executable-regions throws throwable;
+    assert-mysql-sql-rejected; 'sql-syntax', "SELECT 'unterminated"
+    assert-mysql-sql-rejected; 'sql-syntax', 'SELECT `unterminated'
+    assert-mysql-sql-rejected; 'sql-syntax', 'SELECT /* unterminated'
+    assert-mysql-sql-rejected; 'sql-syntax', 'SELECT /*!10000 :hidden */ 1'
+    assert-mysql-sql-rejected; 'sql-syntax', 'SELECT 1; /*M!100000 SELECT 2 */'
+
+function test-mysql-rejects-nul-in-ignored-regions throws throwable;
+    assert-mysql-sql-rejected; 'sql-syntax', (b'SELECT 1 # \0'.decode; utf8)
+    assert-mysql-sql-rejected; 'sql-syntax', (b'SELECT 1 --\0'.decode; utf8)
+    assert-mysql-sql-rejected; 'sql-syntax', (b'SELECT 1 /* \0 */'.decode; utf8)
+    assert-mysql-sql-rejected; 'sql-syntax', (b'SELECT \'\\\0\''.decode; utf8)

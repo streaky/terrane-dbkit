@@ -47,6 +47,20 @@ public function error-details database-error; error ref throwable
         throw coercion-error
     return instance database-error; (error-field; parsed.value, 'code'), (error-field; parsed.value, 'operation'), (error-field; parsed.value, 'detail'), (error-field; parsed.value, 'native-code'), (error-field; parsed.value, 'driver')
 
+enum value-origin
+    sqlite
+    postgres
+    mysql
+
+private function value-driver string; origin value-origin
+    match origin
+        case value-origin::postgres
+            return 'postgres'
+        case value-origin::mysql
+            return 'mysql'
+        case value-origin::sqlite
+            return 'sqlite'
+
 public class database-value
     kind string = 'null'
     private integer int64 = 0
@@ -54,7 +68,7 @@ public class database-value
     private text string = ''
     private data bytes = b''
     private boolean bool = false
-    private postgres-origin bool = false
+    private origin value-origin = value-origin::sqlite
 
     private function construct; kind string = 'null', integer int64 = 0, real float64 = 0.0, text string = '', data bytes = b'', boolean bool = false
         this.kind = kind
@@ -65,9 +79,7 @@ public class database-value
         this.boolean = boolean
 
     private function error-driver string;
-        if this.postgres-origin
-            return 'postgres'
-        return 'sqlite'
+        return value-driver; this.origin
 
     function is-null bool;
         return this.kind == 'null'
@@ -128,7 +140,7 @@ public function bool-value database-value; input bool
 public class row
     columns list of string = list
     private values list of database-value = list
-    private postgres-origin bool = false
+    private origin value-origin = value-origin::sqlite
 
     function construct; columns list of string, values list of database-value
         if columns.length != values.length
@@ -137,9 +149,7 @@ public class row
         this.values = move values
 
     private function error-driver string;
-        if this.postgres-origin
-            return 'postgres'
-        return 'sqlite'
+        return value-driver; this.origin
 
     function get database-value throws database-error; index int
         if index < 0 or index >= this.values.length

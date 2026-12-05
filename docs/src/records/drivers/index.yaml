@@ -27,11 +27,10 @@ documentation:
         | --- | --- | --- | --- |
         | SQLite | `sqlite` | Implemented; local databases only | [[dbkit.drivers.sqlite]] |
         | PostgreSQL | `postgres` | Implemented; concrete SQLx PostgreSQL | [[dbkit.drivers.postgresql]] |
-        | MySQL | `mysql` | Reserved name; unavailable | [[dbkit.drivers.mysql]] |
+        | MySQL | `mysql` | Implemented; tested with MariaDB | [[dbkit.drivers.mysql]] |
 
-        `available-drivers` returns `sqlite` and `postgres`. Selecting `mysql`
-        raises `driver-unavailable`; other unrecognized names raise
-        `unknown-driver`. There is no fallback to another backend.
+        `available-drivers` returns `sqlite`, `postgres`, and `mysql`. Unrecognized
+        names raise `unknown-driver`. There is no fallback to another backend.
   sections:
     - id: choosing-a-driver
       title: Choosing a driver
@@ -39,13 +38,9 @@ documentation:
         - type: markdown
           markdown: |-
             SQLite remains the default when constructing `config` and interprets
-            `database` as a local filename. PostgreSQL interprets it as a SQLx
-            PostgreSQL URL. Consult [[dbkit.drivers.sqlite]] or
-            [[dbkit.drivers.postgresql]] for native SQL, value mappings,
-            connection defaults and transaction behavior.
-
-            MySQL remains unavailable; its page records that boundary rather
-            than inventing a connection or SQL-portability contract.
+            `database` as a local filename. PostgreSQL and MySQL take connection
+            URLs. See [[dbkit.drivers.sqlite]], [[dbkit.drivers.postgresql]], or
+            [[dbkit.drivers.mysql]] for each driver's SQL and value mappings.
   see-also:
     - dbkit.api.database
     - dbkit.drivers.sqlite

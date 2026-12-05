@@ -1,0 +1,20 @@
+services:
+  mysql:
+    image: mariadb:13
+    environment:
+      MARIADB_DATABASE: dbkit_test
+      MARIADB_USER: dbkit_test
+      MARIADB_PASSWORD: dbkit_test
+      MARIADB_ROOT_HOST: localhost
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    ports:
+      - "127.0.0.1::3306"
+    volumes:
+      - type: bind
+        source: ./.state/mysql
+        target: /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 1s
+      timeout: 3s
+      retries: 60

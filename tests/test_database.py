@@ -1,60 +1,13 @@
 """Black-box dbkit behavior using the native artifact built from tests/fixtures/database."""
 from pathlib import Path
-import os
-import subprocess
-import sys
+import sqlite3
 import tempfile
 import unittest
-import sqlite3
+
+from database_fixture import DatabaseFixture
 
 
-PACKAGE = Path(__file__).resolve().parents[1]
-ROOT = PACKAGE.parents[1]
-APP = PACKAGE / "tests" / "fixtures" / "database"
-TIMEOUT = 600
-
-
-def compiler_argument():
-    if "--terrane" in sys.argv:
-        index = sys.argv.index("--terrane")
-        if index + 1 >= len(sys.argv):
-            raise RuntimeError("--terrane requires a compiler path")
-        path = Path(sys.argv[index + 1]).resolve()
-        del sys.argv[index:index + 2]
-        return path
-    return Path(os.environ.get("TERRANE", ROOT / "target/release/terrane")).resolve()
-
-
-COMPILER = compiler_argument()
-
-def diagnostics(result):
-    return f"exit={result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-
-
-class DatabaseIntegration(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not COMPILER.is_file():
-            raise RuntimeError(f"Terrane compiler not found: {COMPILER}")
-        built = subprocess.run([str(COMPILER), "build", str(APP)], cwd=ROOT,
-                               capture_output=True, text=True, timeout=TIMEOUT)
-        if built.returncode:
-            raise RuntimeError("Terrane integration build failed\n" + diagnostics(built))
-        # Resolve a relative printed artifact path against the compiler's working directory.
-        candidates = [(Path(line.strip()) if Path(line.strip()).is_absolute()
-                       else ROOT / line.strip()).resolve()
-                      for line in built.stdout.splitlines() if line.strip()]
-        candidates = [path for path in candidates if path.is_file()]
-        if not candidates:
-            raise RuntimeError("Build did not print an existing native artifact path\n" + diagnostics(built))
-        cls.executable = candidates[-1]
-
-    def run_app(self, *args):
-        result = subprocess.run([str(self.executable), *map(str, args)], capture_output=True,
-                                text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, diagnostics(result))
-        return result.stdout.splitlines()
-
+class DatabaseIntegration(DatabaseFixture):
     def test_memory_database_and_public_api(self):
         output = self.run_app("memory")
         self.assertEqual(output, ["affected=1", "rebound=1", "first=safe",
@@ -114,9 +67,10 @@ class DatabaseIntegration(unittest.TestCase):
     def test_raw_and_implicit_transaction_state(self):
         self.assertEqual(self.run_app("transaction-state"),
                          ["database", "transaction-state=true"])
-    def test_unavailable_unknown_and_invalid_configuration(self):
+
+    def test_unknown_driver_and_invalid_configuration(self):
         self.assertEqual(self.run_app("drivers"), [
-            "driver-unavailable", "unknown-driver", "configuration",
+            "configuration", "unknown-driver", "configuration",
         ])
 
     def test_abandoned_transaction_rolls_back_and_releases_file(self):

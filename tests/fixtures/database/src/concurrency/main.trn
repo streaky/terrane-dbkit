@@ -1,8 +1,9 @@
 namespace app/concurrency
 
+from /core/collections import range
 from /core/errors import throwable
 from /core/time import clock, duration
-from /streaky/dbkit import config, connect, connection, statement, database-error, error-details
+from /streaky/dbkit import config, connect, connection, statement, database-error, error-details, integer-value
 from /app/assertions import scenario-failure, assert-equal-int, assert-equal-string, assert-equal-bool
 
 class query-state
@@ -152,3 +153,90 @@ public async function postgres-cancellation-scenario; dsn string
         throw scenario-failure
     heavy.close;
     await database.close;
+
+async function wait-for-mysql-locking-read; running shared ref statement
+    for attempt in (range; 0, 500)
+        rows = await running.query;
+        record = rows.fetch;
+        if record != none
+            if ((record.get; 0).as-integer;) == 1
+                return
+        await clock::sleep; (duration::nanoseconds; 10000000)
+    throw scenario-failure
+
+async function mysql-blocking-query int; prepared shared ref statement
+    await prepared.query;
+    return 1
+
+async function assert-mysql-wrapper-retired; prepared shared ref statement
+    rejected bool = false
+    try
+        await prepared.execute;
+    catch database-error as failure
+        details = error-details; failure
+        assert-equal-string; details.code, 'connection-closed'
+        assert-equal-string; details.driver, 'mysql'
+        rejected = true
+    assert-equal-bool; rejected, true
+
+async function interrupt-mysql-read; database shared ref connection, heavy shared ref statement, running shared ref statement
+    group = task-group; int
+    group.spawn; (mysql-blocking-query; heavy)
+    sibling-started bool = false
+    try
+        await wait-for-mysql-locking-read; running
+        group.spawn; (busy-failure; database)
+        sibling-started = true
+    finally
+        outcomes = await group.drain;
+        if sibling-started
+            assert-equal-bool; outcomes[0].cancelled, true
+            sibling-error = outcomes[1].error
+            if sibling-error != none
+                assert-equal-string; (error-details; sibling-error).code, 'connection-busy'
+            else
+                throw scenario-failure
+
+public async function mysql-cancellation-scenario; dsn string
+    database = await connect; (instance config; 'mysql', dsn)
+    blocker = await connect; (instance config; 'mysql', dsn)
+    try
+        await blocker.execute; 'DROP TABLE IF EXISTS dbkit_mysql_cancel'
+        await blocker.execute; 'CREATE TABLE dbkit_mysql_cancel (id BIGINT PRIMARY KEY, marker INTEGER) ENGINE=InnoDB'
+        await blocker.execute; 'INSERT INTO dbkit_mysql_cancel VALUES (1, 0)'
+        await blocker.begin;
+        await blocker.execute; 'UPDATE dbkit_mysql_cancel SET marker = 1 WHERE id = 1'
+
+        ids = await database.query; 'SELECT CONNECTION_ID()'
+        server-id = ids.fetch;
+        running = await blocker.prepare; 'SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = :id AND INFO LIKE \'%FOR UPDATE%\''
+        if server-id != none
+            running.bind; 'id', (integer-value; ((server-id.get; 0).as-integer;))
+        else
+            throw scenario-failure
+
+        await database.execute; 'SET SESSION innodb_lock_wait_timeout = 15'
+        await database.begin;
+        await database.execute; 'INSERT INTO dbkit_mysql_cancel VALUES (2, 0)'
+        heavy = await database.prepare; 'SELECT marker FROM dbkit_mysql_cancel WHERE id = 1 FOR UPDATE'
+        unrelated = await database.prepare; 'SELECT 7'
+        await interrupt-mysql-read; database, heavy, running
+
+        assert-equal-bool; (database.is-open;), false
+        await assert-mysql-wrapper-retired; heavy
+        await assert-mysql-wrapper-retired; unrelated
+
+        # Let the server finish the blocked read. Reclaiming key 2 distinguishes
+        # a real rollback from a transaction that is merely invisible to reads.
+        await blocker.rollback;
+        fresh = await connect; (instance config; 'mysql', dsn)
+        try
+            await fresh.execute; 'SET SESSION innodb_lock_wait_timeout = 5'
+            inserted = await fresh.execute; 'INSERT INTO dbkit_mysql_cancel VALUES (2, 1)'
+            assert-equal-int; inserted.affected, 1
+        finally
+            await fresh.close;
+    finally
+        await blocker.close;
+        await database.close;
+    print; 'mysql-cancel=true'

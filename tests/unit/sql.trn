@@ -87,3 +87,16 @@ function test-comment-prefixes-remain-ordinary-operators throws throwable;
     assert-sql-rejected; 'multiple-statements', 'select 1; /'
     assert-sql-rejected; 'multiple-statements', 'select 1; -2'
     assert-sql-rejected; 'multiple-statements', 'select 1; /2'
+
+function test-built-in-drivers-are-advertised throws throwable;
+    sqlite = false
+    postgres = false
+    mysql = false
+    drivers = available-drivers;
+    for driver in drivers
+        sqlite = sqlite or driver == 'sqlite'
+        postgres = postgres or driver == 'postgres'
+        mysql = mysql or driver == 'mysql'
+    assert-equal-bool; sqlite, true
+    assert-equal-bool; postgres, true
+    assert-equal-bool; mysql, true

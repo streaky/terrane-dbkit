@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18-bookworm
+    image: postgres:19-bookworm
     environment:
       POSTGRES_DB: dbkit_test
       POSTGRES_USER: dbkit_test

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added the `mysql` driver for MySQL and MariaDB to the existing connection,
+  statement, and value API. `tests/run_tests.sh --mysql-only` runs its live
+  integration tests using a dedicated MariaDB Compose stack.
+
 - Replaced inline Rust for SQLite and PostgreSQL metadata, raw-cell reads,
   column names, and parameter-type lookup with projected SQLx calls, and for
   PostgreSQL REAL narrowing with Terrane numeric operations. Behavior and
@@ -23,7 +27,7 @@
   PostgreSQL-aware named SQL, typed nulls, checked integer/REAL parameters, strict
   native value mappings, raw/failed transaction state and cancellation recovery.
   The package profile now also requires `networking`.
-- Added a PostgreSQL 18 Compose test stack with a dedicated bind mount. Managed
+- Added a PostgreSQL 19 Compose test stack with a dedicated bind mount. Managed
   runs stop the stack and clear old test data at the start, then retain database
   files after success or failure for inspection. SQLite coverage remains in the
   default managed run.

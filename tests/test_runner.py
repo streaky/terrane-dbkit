@@ -25,26 +25,34 @@ name = Path(sys.argv[0]).name
 backend = 'postgres'
 if name == 'docker':
     phase = next((part for part in ('down', 'up', 'port') if part in sys.argv), 'reset')
-    if any('compose.mysql.yaml' in part or '/.state/mysql:/data' in part for part in sys.argv):
-        backend = 'mysql'
-        phase = 'mysql-' + phase
+    for candidate in ('mysql', 'oracle-mysql'):
+        if any(part.endswith((f'/compose.{candidate}.yaml', f'/.state/{candidate}:/data'))
+               for part in sys.argv):
+            backend = candidate
+            phase = f'{backend}-{phase}'
+            break
+    if backend == 'oracle-mysql' and phase != 'oracle-mysql-reset':
+        project = sys.argv[sys.argv.index('-p') + 1]
+        if not project.startswith('dbkit-oracle-mysql-'):
+            raise SystemExit('Oracle MySQL needs its own Compose project')
 else:
     if name == 'test_mysql.py':
-        backend = 'mysql'
-        phase = 'mysql-suite'
+        phases = (root / 'events').read_text().splitlines()
+        backend = 'oracle-mysql' if 'oracle-mysql-port' in phases else 'mysql'
+        phase = f'{backend}-suite'
     else:
         phase = 'compiler' if name == 'compiler' else 'suite'
 with (root / 'events').open('a') as output:
     output.write(phase + '\n')
 state = root / 'package' / 'tests' / '.state' / backend
-if phase in ('reset', 'mysql-reset'):
+if phase in ('reset', 'mysql-reset', 'oracle-mysql-reset'):
     for item in state.iterdir():
         if item.is_dir():
             import shutil
             shutil.rmtree(item)
         else:
             item.unlink()
-if phase in ('up', 'mysql-up'):
+if phase in ('up', 'mysql-up', 'oracle-mysql-up'):
     if (state / 'inspection').exists():
         raise SystemExit('reset did not precede up')
 if phase == 'suite':
@@ -53,11 +61,12 @@ if phase == 'suite':
     (state / 'inspection').write_text('generated')
     if os.environ.get('FAIL_SUITE'):
         sys.exit(19)
-if phase == 'mysql-suite':
-    if os.environ.get('DBKIT_MYSQL_DSN') != 'mysql://dbkit_test:dbkit_test@127.0.0.1:43306/dbkit_test':
+if phase in ('mysql-suite', 'oracle-mysql-suite'):
+    port = 43306 if backend == 'mysql' else 53306
+    if os.environ.get('DBKIT_MYSQL_DSN') != f'mysql://dbkit_test:dbkit_test@127.0.0.1:{port}/dbkit_test':
         raise SystemExit('incorrect MySQL DSN')
     (state / 'inspection').write_text('generated')
-if phase == 'mysql-up' and os.environ.get('FAIL_MYSQL_START'):
+if phase in ('mysql-up', 'oracle-mysql-up') and os.environ.get('FAIL_MYSQL_START'):
     sys.exit(23)
 if phase == 'down' and os.environ.get('BLOCK_CLEANUP') and 'up' in (root / 'events').read_text().splitlines():
     (root / 'cleanup-ready').write_text(str(os.getpid()))
@@ -87,10 +96,10 @@ if phase == os.environ.get('BLOCK_PHASE'):
         time.sleep(1)
 if phase == 'port':
     print('127.0.0.1:5432')
-if phase == 'mysql-port':
-    if sys.argv[-2:] != ['mysql', '3306']:
+if phase in ('mysql-port', 'oracle-mysql-port'):
+    if sys.argv[-2:] != [backend, '3306']:
         raise SystemExit('incorrect MySQL port lookup')
-    print('127.0.0.1:43306')
+    print('127.0.0.1:43306' if backend == 'mysql' else '127.0.0.1:53306')
 if phase == 'compiler':
     sys.exit(int(os.environ.get('COMPILER_EXIT', '0')))
 '''
@@ -151,11 +160,17 @@ class RunnerLifecycle(unittest.TestCase):
                 for state in states:
                     state.mkdir(parents=True, exist_ok=True)
                     (state / 'inspection').write_text('pre-run')
+                oracle = self.tests / '.state/oracle-mysql'
+                oracle.mkdir(parents=True, exist_ok=True)
+                sentinel = oracle / 'inspection'
+                sentinel.write_text('preserved')
                 result = subprocess.run(self.command, env=dict(self.environment, **environment),
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertEqual((states[0] / 'inspection').read_text(), 'generated')
+                self.assertEqual(sentinel.read_text(), 'preserved')
                 events = self.events()
+                self.assertFalse(any(event.startswith('oracle-mysql-') for event in events), events)
                 self.assertLess(events.index('reset'), events.index('up'))
                 self.assertLess(events.index('mysql-reset'), events.index('mysql-up'))
                 self.assertEqual(events[-2:], ['mysql-down', 'down'])
@@ -173,30 +188,66 @@ class RunnerLifecycle(unittest.TestCase):
         self.assertNotIn('reset', self.events())
         self.assertNotIn('up', self.events())
 
-    def test_server_only_leaves_other_database_untouched(self):
-        for selected, other, expected in (
-            ('mysql', 'postgres', [
+    def test_server_only_resets_and_retains_only_its_database(self):
+        for selected, expected in (
+            ('mysql', [
                 'mysql-down', 'mysql-reset', 'mysql-up', 'mysql-port', 'mysql-suite', 'mysql-down',
             ]),
-            ('postgres', 'mysql', ['down', 'reset', 'up', 'port', 'suite', 'down']),
+            ('oracle-mysql', [
+                'oracle-mysql-down', 'oracle-mysql-reset', 'oracle-mysql-up',
+                'oracle-mysql-port', 'oracle-mysql-suite', 'oracle-mysql-down',
+            ]),
+            ('postgres', ['down', 'reset', 'up', 'port', 'suite', 'down']),
         ):
             with self.subTest(selected=selected):
                 (self.root / 'events').unlink(missing_ok=True)
-                state = self.tests / '.state' / other
-                state.mkdir(parents=True, exist_ok=True)
-                sentinel = state / 'inspection'
-                sentinel.write_text('preserved')
+                backends = ('postgres', 'mysql', 'oracle-mysql')
+                for backend in backends:
+                    state = self.tests / '.state' / backend
+                    state.mkdir(parents=True, exist_ok=True)
+                    (state / 'inspection').write_text('pre-run')
                 result = subprocess.run([*self.command, f'--{selected}-only'], env=self.environment,
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(sentinel.read_text(), 'preserved')
+                for backend in backends:
+                    sentinel = self.tests / '.state' / backend / 'inspection'
+                    self.assertEqual(sentinel.read_text(), 'generated' if backend == selected else 'pre-run')
                 self.assertEqual(self.events(), expected)
+
+    def test_oracle_mode_conflicts_with_each_other_server_mode(self):
+        for conflicting in ('--postgres-only', '--mysql-only'):
+            with self.subTest(conflicting=conflicting):
+                result = subprocess.run([*self.command, '--oracle-mysql-only', conflicting],
+                                        env=self.environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('mutually exclusive', result.stderr)
+                self.assertFalse((self.root / 'events').exists())
+
+    def test_oracle_mode_respects_shared_runner_lock(self):
+        state = self.tests / '.state'
+        state.mkdir()
+        with (state / 'postgres-test.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = subprocess.run([*self.command, '--oracle-mysql-only'], env=self.environment,
+                                    capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('dbkit tests already running', result.stderr)
+        self.assertFalse((self.root / 'events').exists())
 
     def test_failed_mysql_start_cleans_up_both_projects(self):
         result = subprocess.run(self.command, env=dict(self.environment, FAIL_MYSQL_START='1'),
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertEqual(self.events()[-3:], ['mysql-up', 'mysql-down', 'down'])
+
+    def test_failed_oracle_start_cleans_up_only_its_project(self):
+        result = subprocess.run([*self.command, '--oracle-mysql-only'],
+                                env=dict(self.environment, FAIL_MYSQL_START='1'),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(self.events(), [
+            'oracle-mysql-down', 'oracle-mysql-reset', 'oracle-mysql-up', 'oracle-mysql-down',
+        ])
 
     def test_pid_signals_reap_descendants_before_cleanup_and_unlock(self):
         for phase in ('compiler', 'port'):

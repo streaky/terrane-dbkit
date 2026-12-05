@@ -3,8 +3,13 @@
 ## Unreleased
 
 - Added the `mysql` driver for MySQL and MariaDB to the existing connection,
-  statement, and value API. `tests/run_tests.sh --mysql-only` runs its live
-  integration tests using a dedicated MariaDB Compose stack.
+  statement, and value API. Unknown driver names still raise `unknown-driver`;
+  `driver-unavailable` is no longer emitted. While a connection has an active
+  operation, `in-transaction` reports `transaction-state-unknown` with a busy
+  detail rather than a cancellation detail.
+- The default managed tests now start and reset MariaDB as well as PostgreSQL.
+  Use `--mysql-only` for MariaDB or `--oracle-mysql-only` for the opt-in
+  Oracle MySQL release gate.
 
 - Replaced inline Rust for SQLite and PostgreSQL metadata, raw-cell reads,
   column names, and parameter-type lookup with projected SQLx calls, and for

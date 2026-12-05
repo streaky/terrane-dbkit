@@ -37,6 +37,24 @@ documentation:
       diagnostic: null
       markdown: null
   sections:
+    - id: connection-settings
+      title: Connection URL, TLS and session defaults
+      blocks:
+        - type: markdown
+          markdown: |-
+            dbkit requires `mysql://` even for MariaDB. An empty URL or another
+            scheme (including `mariadb://`) raises `configuration`.
+
+            SQLx defaults to `ssl-mode=PREFERRED`: it uses TLS when the server
+            offers it, but permits plaintext otherwise. Neither `PREFERRED` nor
+            `REQUIRED` authenticates the server. For remote connections use
+            `ssl-mode=VERIFY_IDENTITY` with a trusted CA and a hostname that
+            matches the certificate. `VERIFY_CA` alone does not check the hostname.
+
+            By default SQLx uses `utf8mb4`, sets the session time zone to
+            `+00:00`, and adds `PIPES_AS_CONCAT` and `NO_ENGINE_SUBSTITUTION`
+            to the SQL mode. In particular, `||` concatenates strings in a
+            dbkit session even if it means logical OR in another client.
     - id: parameters
       title: Named SQL
       blocks:
@@ -52,6 +70,21 @@ documentation:
             The scanner assumes default MySQL quote and escape rules. Do not
             change the session to a mode with different lexical rules such as
             `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES`.
+    - id: schema-changes
+      title: Schema changes and statement caching
+      blocks:
+        - type: markdown
+          markdown: |-
+            MySQL and MariaDB reuse cached prepared statements on the same
+            connection. Queries with rows use the column names returned by
+            execution. If a query returns no rows, dbkit asks the server to
+            describe the SQL with a separate, uncached prepare. This reports
+            the current columns after a completed schema change without
+            rerunning the query or evicting cached statements.
+
+            The describe is a separate round trip. If another connection
+            changes the schema between execution and describe, the empty
+            result's columns may reflect the later schema.
     - id: values
       title: Parameters and result types
       blocks:
@@ -63,11 +96,16 @@ documentation:
             and SQL mode; binding a value does not override that policy.
 
             Results preserve SQL null, floating-point, text, and binary values.
-            Integer columns map to dbkit integers; unsigned results above the
-            signed 64-bit range raise `conversion` rather than wrapping. A column
-            reported as `BOOLEAN` by SQLx (including signed `TINYINT(1)`) returns
-            a bool. Unsupported non-null types, such as DECIMAL and timestamps,
-            require an explicit SQL cast to a supported result type.
+            Integer columns and `BIT` map to dbkit integers; unsigned results
+            above the signed 64-bit range raise `conversion` rather than
+            wrapping. A column reported as `BOOLEAN` by SQLx (including signed
+            and unsigned `TINYINT(1)`) returns false for zero and true for
+            nonzero. `JSON` columns return text on both Oracle MySQL and MariaDB;
+            formatting follows the database, not dbkit. Character columns
+            with binary sorting collations still return text; true binary
+            columns return bytes regardless of their contents. Unsupported
+            non-null types, such as DECIMAL and timestamps, require an
+            explicit SQL cast to a supported result type.
     - id: transactions
       title: Transactions and cancellation
       blocks:
@@ -94,7 +132,7 @@ documentation:
             Already buffered rows remain usable. A normal server error does
             not by itself close the connection.
     - id: testing
-      title: Run the MariaDB integration tests
+      title: Routine MariaDB tests and the Oracle MySQL release gate
       blocks:
         - type: markdown
           markdown: |-
@@ -103,6 +141,13 @@ documentation:
             discovers its loopback port. It stops the stack on exit and retains
             `tests/.state/mysql` for inspection. **The next managed MySQL run
             resets that directory.** `--mysql-only` does not reset PostgreSQL.
+
+            Oracle MySQL has a separate, opt-in `mysql:9` stack. Run
+            `tests/run_tests.sh --oracle-mysql-only` when changing MySQL driver
+            behavior and before release. It runs the same scenarios against
+            Oracle MySQL 9.x, retaining `tests/.state/oracle-mysql` and resetting
+            only that directory on its next run. The default suite remains
+            SQLite, PostgreSQL, and MariaDB.
 
             To run `tests/test_mysql.py` directly, set `DBKIT_MYSQL_DSN` to an
             explicitly disposable database. The direct suite changes fixture

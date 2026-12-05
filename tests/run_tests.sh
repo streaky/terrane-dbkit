@@ -19,9 +19,9 @@ while (($#)); do
       COMPILER_INPUT="$2"
       shift 2
       ;;
-    --postgres-only|--mysql-only)
+    --postgres-only|--mysql-only|--oracle-mysql-only)
       if [[ -n "$SERVER_ONLY" && "$SERVER_ONLY" != "$1" ]]; then
-        echo "--postgres-only and --mysql-only are mutually exclusive" >&2
+        echo "--postgres-only, --mysql-only, and --oracle-mysql-only are mutually exclusive" >&2
         exit 2
       fi
       SERVER_ONLY="$1"
@@ -103,6 +103,7 @@ stack_project() {
 }
 start_stack() {
   local backend="$1" image="$2" container_port="$3" dsn_variable="$4"
+  local dsn_scheme="${5:-$backend}"
   local state_dir="$STATE_PARENT/$backend"
   [[ ! -L "$state_dir" && (! -e "$state_dir" || -d "$state_dir") ]] || {
     echo "refusing unsafe $backend data directory: $state_dir" >&2
@@ -126,7 +127,7 @@ start_stack() {
     echo "could not determine $backend host port" >&2
     return 1
   fi
-  export "$dsn_variable=$backend://dbkit_test:dbkit_test@127.0.0.1:$port/dbkit_test"
+  export "$dsn_variable=$dsn_scheme://dbkit_test:dbkit_test@127.0.0.1:$port/dbkit_test"
 }
 cleanup() {
   local status=$?
@@ -166,20 +167,27 @@ trap cleanup EXIT
 trap 'on_signal INT 130' INT
 trap 'on_signal TERM 143' TERM
 
-if [[ "$SERVER_ONLY" != --mysql-only ]]; then
+if [[ -z "$SERVER_ONLY" || "$SERVER_ONLY" == --postgres-only ]]; then
   start_stack postgres postgres:19-bookworm 5432 DBKIT_POSTGRES_DSN
 fi
-if [[ "$SERVER_ONLY" != --postgres-only ]]; then
-  start_stack mysql mariadb:13 3306 DBKIT_MYSQL_DSN
-fi
+case "$SERVER_ONLY" in
+  ""|--mysql-only)
+    start_stack mysql mariadb:13 3306 DBKIT_MYSQL_DSN
+    ;;
+  --oracle-mysql-only)
+    start_stack oracle-mysql mysql:9 3306 DBKIT_MYSQL_DSN mysql
+    ;;
+esac
 export TERRANE="$COMPILER"
 if [[ -z "$SERVER_ONLY" ]]; then
   run_owned "$COMPILER" test "$PACKAGE_DIR"
   run_owned python3 "$TESTS_DIR/test_database.py" "${PY_ARGS[@]}"
 fi
-if [[ "$SERVER_ONLY" != --mysql-only ]]; then
+if [[ -z "$SERVER_ONLY" || "$SERVER_ONLY" == --postgres-only ]]; then
   run_owned python3 "$TESTS_DIR/test_postgres.py" "${PY_ARGS[@]}"
 fi
-if [[ "$SERVER_ONLY" != --postgres-only ]]; then
-  run_owned python3 "$TESTS_DIR/test_mysql.py" "${PY_ARGS[@]}"
-fi
+case "$SERVER_ONLY" in
+  ""|--mysql-only|--oracle-mysql-only)
+    run_owned python3 "$TESTS_DIR/test_mysql.py" "${PY_ARGS[@]}"
+    ;;
+esac

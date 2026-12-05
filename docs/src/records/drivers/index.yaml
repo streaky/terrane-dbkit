@@ -27,7 +27,7 @@ documentation:
         | --- | --- | --- | --- |
         | SQLite | `sqlite` | Implemented; local databases only | [[dbkit.drivers.sqlite]] |
         | PostgreSQL | `postgres` | Implemented; concrete SQLx PostgreSQL | [[dbkit.drivers.postgresql]] |
-        | MySQL | `mysql` | Implemented; tested with MariaDB | [[dbkit.drivers.mysql]] |
+        | MySQL | `mysql` | Implemented; MariaDB routine suite and Oracle MySQL release gate | [[dbkit.drivers.mysql]] |
 
         `available-drivers` returns `sqlite`, `postgres`, and `mysql`. Unrecognized
         names raise `unknown-driver`. There is no fallback to another backend.

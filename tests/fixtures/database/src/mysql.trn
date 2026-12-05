@@ -1,0 +1,209 @@
+namespace app
+
+from /streaky/dbkit import config, connect, database-error, error-details, text-value, integer-value, real-value, bytes-value, bool-value, null-value
+from /app/assertions import scenario-failure, assert-equal-int, assert-equal-string, assert-equal-bool
+
+async function mysql-values-scenario; dsn string
+    database = await connect; (instance config; 'mysql', dsn)
+    try
+        await database.execute; 'DROP TABLE IF EXISTS dbkit_mysql_values'
+        await database.execute; 'CREATE TABLE dbkit_mysql_values (id BIGINT PRIMARY KEY, flag BOOLEAN, label VARCHAR(80), payload VARBINARY(8), measurement DOUBLE) DEFAULT CHARSET=utf8mb4'
+        insert = await database.prepare; 'INSERT INTO dbkit_mysql_values VALUES (:id, :flag, :label, :payload, :measurement)'
+        sample-text = 'snowman ☃ \' :literal; ?'
+        insert.bind; 'id', (integer-value; -9223372036854775808)
+        insert.bind; 'flag', (bool-value; false)
+        insert.bind; 'label', (text-value; sample-text)
+        insert.bind; 'payload', (bytes-value; b'\0\xff')
+        insert.bind; 'measurement', (real-value; 1.25)
+        inserted = await insert.execute;
+        assert-equal-int; inserted.affected, 1
+        insert.bind; 'id', (integer-value; 9223372036854775807)
+        insert.bind; 'flag', (bool-value; true)
+        insert.bind; 'label', (text-value; '')
+        insert.bind; 'payload', (bytes-value; b'')
+        insert.bind; 'measurement', (null-value;)
+        inserted = await insert.execute;
+        assert-equal-int; inserted.affected, 1
+        insert.close;
+        rows = await database.query; 'SELECT id, flag, label, payload, measurement FROM dbkit_mysql_values ORDER BY id'
+        assert-equal-int; rows.columns.length, 5
+        record = rows.fetch;
+        if record != none
+            assert-equal-int; ((record.get; 0).as-integer;), -9223372036854775808
+            assert-equal-bool; ((record.get; 1).as-bool;), false
+            assert-equal-string; ((record.named; 'label').as-text;), sample-text
+            assert-equal-bool; ((record.get; 3).as-bytes;) == b'\0\xff', true
+            assert-equal-bool; ((record.get; 4).as-real;) == 1.25, true
+        else
+            throw scenario-failure
+        record = rows.fetch;
+        if record != none
+            assert-equal-int; ((record.get; 0).as-integer;), 9223372036854775807
+            assert-equal-bool; ((record.get; 1).as-bool;), true
+            assert-equal-string; ((record.get; 2).as-text;), ''
+            assert-equal-bool; ((record.get; 3).as-bytes;) == b'', true
+            assert-equal-bool; ((record.get; 4).is-null;), true
+        else
+            throw scenario-failure
+        assert-equal-bool; (rows.fetch;) == none, true
+        empty = await database.query; 'SELECT label AS no_records FROM dbkit_mysql_values WHERE 0'
+        assert-equal-int; empty.columns.length, 1
+        assert-equal-string; empty.columns[0], 'no_records'
+        assert-equal-bool; (empty.fetch;) == none, true
+        repeated = await database.prepare; 'SELECT CAST(CONCAT(:word, \':literal\', :word) AS CHAR CHARACTER SET utf8mb4) AS `joined:name` # :comment ?'
+        repeated.bind; 'word', (text-value; 'x')
+        rows = await repeated.query;
+        record = rows.fetch;
+        if record != none
+            assert-equal-string; ((record.named; 'joined:name').as-text;), 'x:literalx'
+        else
+            throw scenario-failure
+        repeated.close;
+    finally
+        await database.close;
+    print; 'mysql-values=true'
+
+async function mysql-native-types-scenario; dsn string
+    database = await connect; (instance config; 'mysql', dsn)
+    try
+        await database.execute; 'DROP TABLE IF EXISTS dbkit_mysql_native_types'
+        create = ('CREATE TABLE dbkit_mysql_native_types (' +
+            'unsigned_flag TINYINT(1) UNSIGNED, narrow FLOAT, ' +
+            'u8 TINYINT UNSIGNED, u16 SMALLINT UNSIGNED, u24 MEDIUMINT UNSIGNED, ' +
+            'u32 INT UNSIGNED, u64 BIGINT UNSIGNED, model_year YEAR, flags BIT(12), ' +
+            "color ENUM('red', 'blue'), fixed_text CHAR(4), fixed_bytes BINARY(4), " +
+            'tiny_text TINYTEXT, regular_text TEXT, medium_text MEDIUMTEXT, long_text LONGTEXT, ' +
+            'tiny_bytes TINYBLOB, regular_bytes BLOB, medium_bytes MEDIUMBLOB, long_bytes LONGBLOB, ' +
+            'document JSON) DEFAULT CHARSET=utf8mb4')
+        await database.execute; create
+        insert = ('INSERT INTO dbkit_mysql_native_types VALUES (' +
+            '255, -2.5, 255, 65535, 16777215, 4294967295, 9223372036854775807, ' +
+            "2026, b'101001010001', 'blue', 'code', X'FF01', " +
+            "'tiny ☃', 'short ☃', 'medium ☃', 'long ☃', " +
+            "X'00FF', X'3432', X'02FF', X'03FF', '42')")
+        await database.execute; insert
+        rows = await database.query; 'SELECT * FROM dbkit_mysql_native_types'
+        record = rows.fetch;
+        if record != none
+            assert-equal-bool; ((record.named; 'unsigned_flag').as-bool;), true
+            assert-equal-bool; ((record.named; 'narrow').as-real;) == -2.5, true
+            assert-equal-int; ((record.named; 'u8').as-integer;), 255
+            assert-equal-int; ((record.named; 'u16').as-integer;), 65535
+            assert-equal-int; ((record.named; 'u24').as-integer;), 16777215
+            assert-equal-int; ((record.named; 'u32').as-integer;), 4294967295
+            assert-equal-int; ((record.named; 'u64').as-integer;), 9223372036854775807
+            assert-equal-int; ((record.named; 'model_year').as-integer;), 2026
+            assert-equal-int; ((record.named; 'flags').as-integer;), 2641
+            assert-equal-string; ((record.named; 'color').as-text;), 'blue'
+            assert-equal-string; ((record.named; 'fixed_text').as-text;), 'code'
+            assert-equal-bool; ((record.named; 'fixed_bytes').as-bytes;) == b'\xff\x01\0\0', true
+            assert-equal-string; ((record.named; 'tiny_text').as-text;), 'tiny ☃'
+            assert-equal-string; ((record.named; 'regular_text').as-text;), 'short ☃'
+            assert-equal-string; ((record.named; 'medium_text').as-text;), 'medium ☃'
+            assert-equal-string; ((record.named; 'long_text').as-text;), 'long ☃'
+            assert-equal-bool; ((record.named; 'tiny_bytes').as-bytes;) == b'\0\xff', true
+            # Same payload as the JSON column; the wire collation, not the
+            # contents, must decide whether dbkit returns bytes or text.
+            assert-equal-bool; ((record.named; 'regular_bytes').as-bytes;) == b'42', true
+            assert-equal-bool; ((record.named; 'medium_bytes').as-bytes;) == b'\x02\xff', true
+            assert-equal-bool; ((record.named; 'long_bytes').as-bytes;) == b'\x03\xff', true
+            # A scalar avoids relying on server-specific JSON whitespace or key order.
+            assert-equal-string; ((record.named; 'document').as-text;), '42'
+        else
+            throw scenario-failure
+        assert-equal-bool; (rows.fetch;) == none, true
+    finally
+        await database.close;
+    print; 'mysql-native-types=true'
+
+async function mysql-errors-scenario; dsn string
+    database = await connect; (instance config; 'mysql', dsn)
+    try
+        await database.execute; 'DROP TABLE IF EXISTS dbkit_mysql_unique'
+        await database.execute; 'CREATE TABLE dbkit_mysql_unique (label VARCHAR(80) PRIMARY KEY) ENGINE=InnoDB'
+        insert = await database.prepare; 'INSERT INTO dbkit_mysql_unique VALUES (:label)'
+        await database.begin;
+        rejected bool = false
+        try
+            await insert.execute;
+        catch database-error as failure
+            assert-equal-string; (error-details; failure).code, 'missing-parameter'
+            rejected = true
+        assert-equal-bool; rejected, true
+        assert-equal-bool; (database.in-transaction;), true
+        insert.bind; 'label', (text-value; 'private-test-value')
+        await insert.execute;
+        rejected = false
+        try
+            await insert.execute;
+        catch database-error as failure
+            details = error-details; failure
+            assert-equal-string; details.code, 'database'
+            assert-equal-string; details.operation, 'execute'
+            assert-equal-string; details.driver, 'mysql'
+            assert-equal-string; details.native-code, ''
+            rejected = true
+        assert-equal-bool; rejected, true
+        assert-equal-bool; (database.in-transaction;), true
+        insert.bind; 'label', (text-value; 'recovered')
+        inserted = await insert.execute;
+        assert-equal-int; inserted.affected, 1
+        await database.commit;
+        assert-equal-bool; (database.in-transaction;), false
+        rejected = false
+        try
+            await database.query; 'SELECT CAST(18446744073709551615 AS UNSIGNED)'
+        catch database-error as failure
+            details = error-details; failure
+            assert-equal-string; details.code, 'conversion'
+            assert-equal-string; details.driver, 'mysql'
+            rejected = true
+        assert-equal-bool; rejected, true
+        assert-equal-int; ((await scalar; database, 'SELECT COUNT(*) FROM dbkit_mysql_unique').as-integer;), 2
+        insert.close;
+    finally
+        await database.close;
+    print; 'mysql-errors=true'
+
+async function mysql-transactions-scenario; dsn string
+    database = await connect; (instance config; 'mysql', dsn)
+    try
+        await database.execute; 'DROP TABLE IF EXISTS dbkit_mysql_tx'
+        await database.execute; 'CREATE TABLE dbkit_mysql_tx (id BIGINT PRIMARY KEY) ENGINE=InnoDB'
+        await database.execute; "  sTaRt\tTRANSACTION; "
+        assert-equal-bool; (database.in-transaction;), true
+        await database.execute; 'INSERT INTO dbkit_mysql_tx VALUES (1)'
+        rejected bool = false
+        try
+            await database.execute; 'COMMIT; ROLLBACK'
+        catch database-error as failure
+            assert-equal-string; (error-details; failure).code, 'multiple-statements'
+            rejected = true
+        assert-equal-bool; rejected, true
+        assert-equal-bool; (database.in-transaction;), true
+        await database.rollback;
+        assert-equal-bool; (database.in-transaction;), false
+        assert-equal-int; ((await scalar; database, 'SELECT COUNT(*) FROM dbkit_mysql_tx').as-integer;), 0
+        await database.begin;
+        await database.execute; 'INSERT INTO dbkit_mysql_tx VALUES (2)'
+        await database.execute; 'ALTER TABLE dbkit_mysql_tx ADD COLUMN marker INTEGER DEFAULT 3'
+        assert-equal-bool; (database.in-transaction;), false
+        await database.execute; 'SET autocommit = 0'
+        assert-equal-bool; (database.in-transaction;), false
+        await database.execute; 'INSERT INTO dbkit_mysql_tx VALUES (4, 5)'
+        assert-equal-bool; (database.in-transaction;), true
+        await database.execute; 'ROLLBACK'
+        assert-equal-bool; (database.in-transaction;), false
+        await database.execute; 'SET autocommit = 1'
+        rows = await database.query; 'SELECT id, marker FROM dbkit_mysql_tx'
+        await database.close;
+        record = rows.fetch;
+        if record != none
+            assert-equal-int; ((record.get; 0).as-integer;), 2
+            assert-equal-int; ((record.get; 1).as-integer;), 3
+        else
+            throw scenario-failure
+        assert-equal-bool; (rows.fetch;) == none, true
+    finally
+        await database.close;
+    print; 'mysql-transactions=true'

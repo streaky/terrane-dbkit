@@ -13,23 +13,157 @@ documentation:
   status: complete
   title: MySQL
   title-style: text
-  summary: The reserved MySQL driver name and its current unavailability.
-  tags: [database, drivers, mysql]
+  summary: Using the MySQL driver with MySQL connection URLs, named bindings, and the MariaDB test server.
+  tags: [database, drivers, mysql, mariadb]
   blocks:
     - type: markdown
       markdown: |-
-        MySQL is not implemented in the current dbkit release. The reserved
-        configuration name is `mysql`. Selecting it raises `driver-unavailable`
-        before a connection is opened; it is not included in `available-drivers`
-        and does not fall back to SQLite.
+        Select `mysql` for both MySQL and MariaDB. Pass a `mysql://` connection URL
+        as the `database` setting; `mariadb` is not a separate driver name. Use
+        the same connection, statement, and row API as the other backends.
+    - type: example
+      id: connect-mysql
+      title: Connect to the selected database
+      language: terrane
+      mode: illustrative
+      target: null
+      timeout-ms: null
+      source: |-
+        from /streaky/dbkit import config, connect
 
-        No MySQL DSN, credentials, transport, TLS, pooling, value mapping, or
-        placeholder-translation contract is exposed. This page records current
-        availability, not a simulated driver or a committed implementation plan.
-        Do not infer MySQL behavior from another driver's settings or SQL scanner.
-        See [[dbkit.drivers]] for the support matrix and the SQLite/PostgreSQL
-        reference pages for the implemented backends.
-  sections: []
+        database = await connect; (instance config; 'mysql', url)
+        statement = await database.prepare; 'SELECT body FROM notes WHERE id = :id'
+      response: null
+      diagnostic: null
+      markdown: null
+  sections:
+    - id: connection-settings
+      title: Connection URL, TLS and session defaults
+      blocks:
+        - type: markdown
+          markdown: |-
+            dbkit requires `mysql://` even for MariaDB. An empty URL or another
+            scheme (including `mariadb://`) raises `configuration`.
+
+            SQLx defaults to `ssl-mode=PREFERRED`: it uses TLS when the server
+            offers it, but permits plaintext otherwise. Neither `PREFERRED` nor
+            `REQUIRED` authenticates the server. For remote connections use
+            `ssl-mode=VERIFY_IDENTITY` with a trusted CA and a hostname that
+            matches the certificate. `VERIFY_CA` alone does not check the hostname.
+
+            By default SQLx uses `utf8mb4`, sets the session time zone to
+            `+00:00`, and adds `PIPES_AS_CONCAT` and `NO_ENGINE_SUBSTITUTION`
+            to the SQL mode. In particular, `||` concatenates strings in a
+            dbkit session even if it means logical OR in another client.
+    - id: parameters
+      title: Named SQL
+      blocks:
+        - type: markdown
+          markdown: |-
+            Use `:name` for each value. The scanner translates each occurrence
+            to a native `?` in order; repeated names reuse the same binding.
+            Literal question-mark placeholders are not accepted. Names inside
+            strings, backtick identifiers, and ordinary comments are not bindings.
+            MySQL user and system variables (`@name`, `@@name`) are SQL, not
+            dbkit bindings. Executable comments are not supported.
+
+            The scanner assumes default MySQL quote and escape rules. Do not
+            change the session to a mode with different lexical rules such as
+            `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES`.
+    - id: schema-changes
+      title: Schema changes and statement caching
+      blocks:
+        - type: markdown
+          markdown: |-
+            MySQL and MariaDB reuse cached prepared statements on the same
+            connection. Queries with rows use the column names returned by
+            execution. If a query returns no rows, dbkit asks the server to
+            describe the SQL with a separate, uncached prepare. This reports
+            the current columns after a completed schema change without
+            rerunning the query or evicting cached statements.
+
+            The describe is a separate round trip. If another connection
+            changes the schema between execution and describe, the empty
+            result's columns may reflect the later schema.
+    - id: values
+      title: Parameters and result types
+      blocks:
+        - type: markdown
+          markdown: |-
+            Bind null, bool, signed 64-bit integer, real, text, or bytes. Unlike
+            PostgreSQL, the driver gets a parameter count, not a reliable target
+            type for each placeholder. The server applies its column conversions
+            and SQL mode; binding a value does not override that policy.
+
+            Results preserve SQL null, floating-point, text, and binary values.
+            Integer columns and `BIT` map to dbkit integers; unsigned results
+            above the signed 64-bit range raise `conversion` rather than
+            wrapping. A column reported as `BOOLEAN` by SQLx (including signed
+            and unsigned `TINYINT(1)`) returns false for zero and true for
+            nonzero. `JSON` columns return text on both Oracle MySQL and MariaDB;
+            formatting follows the database, not dbkit. Character columns
+            with binary sorting collations still return text; true binary
+            columns return bytes regardless of their contents. Unsupported
+            non-null types, such as DECIMAL and timestamps, require an
+            explicit SQL cast to a supported result type.
+    - id: transactions
+      title: Transactions and cancellation
+      blocks:
+        - type: markdown
+          markdown: |-
+            `in-transaction` follows the server, including raw transaction
+            commands and implicit commits from DDL. MariaDB exposes this through
+            `@@session.in_transaction`. On MySQL, dbkit assigns the current
+            session GTID-tracking setting to itself: the server permits this
+            when idle and rejects it with error 1766 inside a transaction.
+            This inspection does not require access to Performance Schema.
+
+            Prefer `begin`, `commit`, and `rollback` for transaction control.
+            MySQL does not support every command in the prepared-statement
+            protocol. Direct `execute` accepts the plain transaction commands
+            (`BEGIN`, `START TRANSACTION`, `COMMIT`, and `ROLLBACK`); explicit
+            `prepare` still requires a command the server can prepare. A rejected
+            preparation is never retried as arbitrary unprepared SQL.
+
+            Cancellation during native MySQL I/O closes the connection and
+            invalidates its statements. SQLx cannot reliably resume a partial
+            protocol response, so dbkit never hands that session to another
+            caller or retries the interrupted SQL. Reconnect to continue.
+            Already buffered rows remain usable. A normal server error does
+            not by itself close the connection.
+    - id: testing
+      title: Routine MariaDB tests and the Oracle MySQL release gate
+      blocks:
+        - type: markdown
+          markdown: |-
+            The `mysql` test stack tracks MariaDB 13.x (`mariadb:13` in `tests/compose.mysql.yaml`).
+            The managed runner starts a fresh database, waits for readiness, and
+            discovers its loopback port. It stops the stack on exit and retains
+            `tests/.state/mysql` for inspection. **The next managed MySQL run
+            resets that directory.** `--mysql-only` does not reset PostgreSQL.
+
+            Oracle MySQL has a separate, opt-in `mysql:9` stack. Run
+            `tests/run_tests.sh --oracle-mysql-only` when changing MySQL driver
+            behavior and before release. It runs the same scenarios against
+            Oracle MySQL 9.x, retaining `tests/.state/oracle-mysql` and resetting
+            only that directory on its next run. The default suite remains
+            SQLite, PostgreSQL, and MariaDB.
+
+            To run `tests/test_mysql.py` directly, set `DBKIT_MYSQL_DSN` to an
+            explicitly disposable database. The direct suite changes fixture
+            tables; it does not manage the server or reset the data directory.
+        - type: example
+          id: run-mysql-test-stack
+          title: Run from the dbkit package
+          language: console
+          mode: illustrative
+          target: null
+          timeout-ms: null
+          source: |-
+            tests/run_tests.sh --mysql-only --terrane "$(command -v terrane)" -v
+          response: null
+          diagnostic: null
+          markdown: null
   see-also:
     - dbkit.drivers
     - dbkit.api.database

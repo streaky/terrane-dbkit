@@ -1,0 +1,266 @@
+namespace streaky/dbkit
+
+from /core/collections import list
+from /core/errors import integer-conversion-overflow
+from /deps/sqlx-core import Error as native-sqlx-error
+from /deps/sqlx-core/sql-str import SqlStr as native-sql
+from /deps/sqlx-mysql import
+    MySqlConnectOptions as mysql-options, MySqlConnection as mysql-connection,
+    MySqlStatement as mysql-statement, MySqlArguments as mysql-arguments,
+    MySqlRow as mysql-row, MySqlColumn as mysql-column,
+    MySqlValue as mysql-value, MySqlTypeInfo as mysql-type-info,
+    MySqlQueryResult as mysql-query-result
+
+private function mysql-failure database-error; operation string
+    return instance database-error; 'database', operation, 'MySQL operation failed', '', 'mysql'
+
+private function mysql-connect-options mysql-options; dsn ref string
+    if not (dsn.contains.start; 'mysql://')
+        throw database-error; 'configuration', 'connect', 'expected a mysql:// connection URL', '', 'mysql'
+    try
+        return mysql-options::from_str; dsn
+    catch native-sqlx-error
+        throw database-error; 'configuration', 'connect', 'invalid MySQL connection URL', '', 'mysql'
+
+# Trim a modifier only when it is a separate word. The input is already
+# stripped of trailing whitespace.
+private function mysql-control-prefix string|none; text ref string, modifier string
+    prefix = text.trim.end; modifier
+    command = prefix.trim.end;
+    if prefix != command
+        return command
+    return none
+
+# Only these complete, unquoted forms can bypass prepared execution. Return
+# canonical SQL, never user text: unlike COM_STMT_PREPARE, COM_QUERY permits
+# multiple statements, and the general scanner assumes the default SQL mode.
+private function mysql-literal-control string|none; text ref string
+    # Keep SQL keywords and whitespace ASCII-only before using Unicode text
+    # operations, and reject non-control candidates without copying them.
+    letters int = 0
+    for byte in text.bytes
+        if byte == 32 or byte == 9 or byte == 10 or byte == 12 or byte == 13 or byte == 59
+            continue
+        if (byte < 65 or byte > 90) and (byte < 97 or byte > 122)
+            return none
+        if letters == 0 and byte != 66 and byte != 98 and byte != 67 and byte != 99 and byte != 82 and byte != 114 and byte != 83 and byte != 115
+            return none
+        letters = letters + 1
+        if letters > 16
+            return none
+    if letters < 5
+        return none
+    command = text
+        .trim;
+        .trim.end; ';'
+        .trim.end;
+        .case-fold;
+    start = mysql-control-prefix; command, 'transaction'
+    if start != none
+        if start == 'start'
+            return 'START TRANSACTION'
+    work = mysql-control-prefix; command, 'work'
+    if work != none
+        command = work
+    switch command
+        case 'begin'
+            return 'BEGIN'
+        case 'commit'
+            return 'COMMIT'
+        case 'rollback'
+            return 'ROLLBACK'
+    return none
+
+# Raw SQL construction and execution against a borrowed MySQL connection
+# are not available together in the projection. Retire when the projected
+# session can execute through the simple protocol.
+private async function mysql-run-control bool; native mutable ref mysql-connection, command native-sql
+    completed bool = rust
+        ::sqlx::raw_sql(command).execute(&mut *native).await.is_ok()
+    return completed
+
+# Detect MariaDB over the simple protocol: its session variable is absent on
+# Oracle MySQL (error 1193). This needs raw execution and the native error
+# number; retire it once transaction status no longer needs a server-specific
+# probe, or when both operations are projected.
+private async function mysql-mariadb-state bool; native mutable ref mysql-connection
+    probe bool|none = rust
+        use ::sqlx::SqlSafeStr as _;
+        let native = &mut *native;
+        let sql = ::sqlx::AssertSqlSafe("SELECT @@session.in_transaction").into_sql_str();
+        match ::sqlx::raw_sql(sql).fetch_all(&mut *native).await {
+            Ok(_) => Some(true),
+            Err(::sqlx::Error::Database(error)) if error.try_downcast_ref::<::sqlx::mysql::MySqlDatabaseError>().is_some_and(|error| error.number() == 1193) => Some(false),
+            Err(_) => None,
+        }
+    if probe != none
+        return probe
+    throw mysql-failure; 'connect'
+
+# MariaDB reports actual transaction state. Oracle MySQL rejects a no-op
+# assignment to the current GTID tracking mode only inside a transaction,
+# including with autocommit disabled. Rust bridges the raw protocol and
+# numeric server error; retire when SQLx exposes its server-status flags.
+private async function mysql-transaction-state bool; native mutable ref mysql-connection, mariadb bool
+    state int32 = rust
+        use ::sqlx::SqlSafeStr as _;
+        let native = &mut *native;
+        if mariadb {
+            let sql = ::sqlx::AssertSqlSafe("SELECT CAST(@@session.in_transaction AS SIGNED)").into_sql_str();
+            match ::sqlx::raw_sql(sql).fetch_all(&mut *native).await {
+                Ok(rows) => match rows.first().and_then(|row| ::sqlx::Row::try_get::<i64, _>(row, 0).ok()) {
+                    Some(0) => 0,
+                    Some(1) => 1,
+                    _ => -1,
+                },
+                Err(_) => -1,
+            }
+        } else {
+            let sql = ::sqlx::AssertSqlSafe("SET SESSION session_track_gtids=@@SESSION.session_track_gtids").into_sql_str();
+            match ::sqlx::raw_sql(sql).execute(&mut *native).await {
+                Ok(_) => 0,
+                Err(::sqlx::Error::Database(error)) if error.try_downcast_ref::<::sqlx::mysql::MySqlDatabaseError>().is_some_and(|error| error.number() == 1766) => 1,
+                Err(_) => -1,
+            }
+        }
+    if state < 0
+        throw mysql-failure; 'transaction-state'
+    return state == 1
+
+private function mysql-statement-sql native-sql; prepared ref mysql-statement
+    return (prepared.sql;).clone;
+
+# SQLx 0.9's uncached prepare is exposed only through the hidden describe API.
+# Retire this bridge when the projection exposes MySQL describe and its columns.
+private async function mysql-describe-columns (list of string)|none; native mutable ref mysql-connection, sql native-sql
+    columns (list of string)|none = rust
+        ::sqlx::Executor::describe(&mut *native, sql).await.ok().map(|description| {
+            let names = description.columns.iter()
+                .map(|column| ::sqlx::Column::name(column).to_owned())
+                .collect();
+            terrane_collection_support::List::new(names)
+        })
+    return move columns
+
+# The projection exposes the borrowed left (type-list) variant only. MySQL
+# supplies the scalar count in the right variant of SQLx's parameter metadata.
+# Retire this bridge when projection exposes that scalar variant.
+private function mysql-parameter-count int64; prepared ref mysql-statement
+    count int64 = rust
+        match ::sqlx::Statement::parameters(&*prepared) {
+            Some(either) => either.right().and_then(|count| i64::try_from(count).ok()).unwrap_or(-1),
+            None => -1,
+        }
+    return count
+
+private function mysql-column-name string; column ref mysql-column
+    return column.name;
+
+private function mysql-row-columns list of string; record ref mysql-row
+    return (record.columns;).map_collect; mysql-column-name
+
+private function mysql-read-value database-value; record ref mysql-row, index int
+    try
+        value = (record.try_get_raw; index).to_owned;
+        cell = mysql-decode-value; value
+        cell.origin = value-origin::mysql
+        return move cell
+    catch integer-conversion-overflow
+        throw database-error; 'column-not-found', 'read-value', 'column index is unavailable', '', 'mysql'
+    catch native-sqlx-error
+        throw database-error; 'conversion', 'read-value', 'MySQL value could not be decoded', '', 'mysql'
+
+# A character collation ending in _bin can make TypeInfo::name report
+# a binary type (including MariaDB JSON). SQLx's string compatibility
+# distinguishes that from the binary character set, but is not projected.
+# Retire when the projection exposes string compatibility or collation.
+private function mysql-has-text-collation bool; value ref mysql-value
+    compatible bool = rust
+        <str as ::sqlx::Type<::sqlx::mysql::MySql>>::compatible(
+            &::sqlx::Value::type_info(&*value),
+        )
+    return compatible
+
+private function mysql-decode-value database-value; value mysql-value
+    if value.is_null;
+        return null-value;
+    kind = (value.type_info;).name;
+    switch kind
+        case 'BOOLEAN'
+            # SQLx narrows bool through i8; signed and unsigned TINYINT(1)
+            # both use BOOLEAN metadata. Only zero vs. nonzero matters.
+            boolean-integer int64 = value.try_decode_unchecked;
+            return bool-value; boolean-integer != 0
+        case 'TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'BIGINT'
+            integer int64 = value.try_decode;
+            return integer-value; integer
+        case 'TINYINT UNSIGNED', 'SMALLINT UNSIGNED', 'MEDIUMINT UNSIGNED', 'INT UNSIGNED', 'BIGINT UNSIGNED', 'YEAR'
+            unsigned uint64 = value.try_decode;
+            return mysql-unsigned-value; unsigned
+        case 'BIT'
+            # SQLx's u64 decoder handles big-endian BIT bytes, but its type
+            # check also expects the UNSIGNED flag, which is not guaranteed.
+            bits uint64 = value.try_decode_unchecked;
+            return mysql-unsigned-value; bits
+        case 'FLOAT'
+            narrow float32 = value.try_decode;
+            return real-value; narrow
+        case 'DOUBLE'
+            real float64 = value.try_decode;
+            return real-value; real
+        case 'JSON'
+            # Native JSON arrives as UTF-8 text despite its distinct type
+            # metadata. Decode as text without parsing or reserializing it.
+            json-text string = value.try_decode_unchecked;
+            return text-value; json-text
+        case 'CHAR', 'VARCHAR', 'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'ENUM'
+            text string = value.try_decode;
+            return text-value; text
+        case 'BINARY', 'VARBINARY', 'TINYBLOB', 'BLOB', 'MEDIUMBLOB', 'LONGBLOB'
+            if mysql-has-text-collation; value
+                text string = value.try_decode;
+                return text-value; text
+            data bytes = value.try_decode;
+            return bytes-value; data
+    throw database-error; 'conversion', 'read-value', 'unsupported MySQL value type', '', 'mysql'
+
+private function mysql-unsigned-value database-value; value uint64
+    signed = value.coerce.checked; int64
+    if signed != none
+        return integer-value; signed
+    throw database-error; 'conversion', 'read-value', 'unsigned MySQL value is outside the supported integer range', '', 'mysql'
+
+private function mysql-decode-row row; record ref mysql-row, columns list of string
+    cells list of database-value = list;
+    index int = 0
+    while index < columns.length
+        cells.append; (mysql-read-value; record, index)
+        index = index + 1
+    result = instance row; columns, cells
+    result.origin = value-origin::mysql
+    return move result
+
+# COM_STMT_EXECUTE carries the actual type of each argument; MySQL parameter
+# descriptions contain only a usable count, not reliable expected types.
+private function mysql-bind; arguments mutable ref mysql-arguments, value database-value
+    switch value.kind
+        case 'null'
+            absent int64|none = none
+            arguments.add; absent
+        case 'integer'
+            integer = value.as-integer;
+            arguments.add; integer
+        case 'real'
+            real = value.as-real;
+            arguments.add; real
+        case 'bool'
+            boolean = value.as-bool;
+            arguments.add; boolean
+        case 'text'
+            text = value.take-text;
+            arguments.add; move text
+        case 'bytes'
+            data = value.take-bytes;
+            arguments.add; move data
+        case else
+            throw database-error; 'conversion', 'bind', 'unsupported database value kind', '', 'mysql'

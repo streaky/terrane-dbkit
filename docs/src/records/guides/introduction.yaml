@@ -13,13 +13,13 @@ documentation:
   status: complete
   title: dbkit
   title-style: text
-  summary: Optional Terrane-native relational database access through SQLite and PostgreSQL.
-  tags: [database, sqlite, postgresql, getting-started]
+  summary: Optional Terrane-native relational database access through SQLite, PostgreSQL, and MySQL.
+  tags: [database, sqlite, postgresql, mysql, getting-started]
   blocks:
     - type: markdown
       markdown: |-
-        `streaky/dbkit` exposes a driver-neutral connection API with SQLite and
-        PostgreSQL drivers. It is not Terrane's canonical database layer. Add a
+        `streaky/dbkit` exposes a driver-neutral connection API with SQLite,
+        PostgreSQL, and MySQL drivers. It is not Terrane's canonical database layer. Add a
         local path dependency and grant `build`, `filesystem`, `threads` and
         `networking` capabilities; use the current compiler and threaded executor.
 
@@ -27,7 +27,7 @@ documentation:
         private, and the package defines no database-shaped Rust facade. See
         [[dbkit.api.database]] for the shared API and narrow native boundaries.
         Backend-specific configuration, SQL, values and limitations live under
-        [[dbkit.drivers.sqlite]] and [[dbkit.drivers.postgresql]].
+        [[dbkit.drivers.sqlite]], [[dbkit.drivers.postgresql]], and [[dbkit.drivers.mysql]].
     - type: example
       id: dbkit-dependency
       title: Local package dependency

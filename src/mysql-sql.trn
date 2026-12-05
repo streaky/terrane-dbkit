@@ -1,0 +1,104 @@
+namespace streaky/dbkit
+
+from /core/collections import list, range
+from /core/encodings import utf8
+
+private function mysql-sql-error throws database-error; code string, message string
+    throw instance database-error; code, 'prepare', message, '', 'mysql'
+
+private function mysql-sql-byte int throws database-error; input ref bytes, index int
+    byte = input[index]
+    if byte == 0
+        mysql-sql-error; 'sql-syntax', 'SQL text must not contain NUL'
+    return byte
+
+private function mysql-after-quote int throws database-error; input ref bytes, index int, quote int
+    cursor = index + 1
+    while cursor < input.length
+        byte = mysql-sql-byte; input, cursor
+        cursor = cursor + 1
+        if byte == quote
+            if cursor >= input.length or input[cursor] != quote
+                return cursor
+            cursor = cursor + 1
+        else if byte == 92 and quote != 96 and cursor < input.length
+            # Backslashes escape string contents, not backtick identifiers.
+            mysql-sql-byte; input, cursor
+            cursor = cursor + 1
+    throw instance database-error; 'sql-syntax', 'prepare', 'unterminated quoted SQL region', '', 'mysql'
+
+private function mysql-after-line-comment int throws database-error; input ref bytes, index int
+    cursor = index
+    while cursor < input.length
+        if (mysql-sql-byte; input, cursor) == 10
+            return cursor + 1
+        cursor = cursor + 1
+    return cursor
+
+private function mysql-after-block-comment int throws database-error; input ref bytes, index int
+    cursor = index
+    if cursor < input.length and (input[cursor] == 33 or (input[cursor] == 77 and cursor + 1 < input.length and input[cursor + 1] == 33))
+        mysql-sql-error; 'sql-syntax', 'executable SQL comments are not supported'
+    while cursor < input.length
+        byte = mysql-sql-byte; input, cursor
+        if byte == 42 and cursor + 1 < input.length and input[cursor + 1] == 47
+            return cursor + 2
+        cursor = cursor + 1
+    throw instance database-error; 'sql-syntax', 'prepare', 'unterminated SQL comment', '', 'mysql'
+
+private function mysql-dash-comment bool; input ref bytes, index int
+    if index + 1 >= input.length or input[index + 1] != 45
+        return false
+    if index + 2 == input.length
+        return true
+    byte = input[index + 2]
+    return byte <= 32 or byte == 127
+
+# Match default SQL quoting (no ANSI_QUOTES or NO_BACKSLASH_ESCAPES).
+private function compile-mysql-sql sql-plan throws database-error; source string
+    input = source.encode; utf8
+    output = ''
+    names list of string = list
+    index int = 0
+    start int = 0
+    semicolon-seen bool = false
+    while index < input.length
+        byte = mysql-sql-byte; input, index
+        if byte == 35
+            index = mysql-after-line-comment; input, index + 1
+            continue
+        if byte == 45 and (mysql-dash-comment; input, index)
+            index = mysql-after-line-comment; input, index + 2
+            continue
+        if byte == 47 and index + 1 < input.length and input[index + 1] == 42
+            index = mysql-after-block-comment; input, index + 2
+            continue
+        if semicolon-seen and byte != 32 and (byte < 9 or byte > 13)
+            mysql-sql-error; 'multiple-statements', 'only one SQL statement is allowed'
+        switch byte
+            case 39, 34, 96
+                index = mysql-after-quote; input, index, byte
+            case 59
+                semicolon-seen = true
+                index = index + 1
+            case 63
+                mysql-sql-error; 'parameter-style', 'positional SQL parameters are not supported'
+            case 58
+                if index + 1 < input.length and input[index + 1] == 61
+                    index = index + 2
+                    continue
+                if index + 1 >= input.length or not (identifier-start; input[index + 1])
+                    mysql-sql-error; 'sql-syntax', 'invalid named SQL parameter'
+                output = output + (sql-text; input[(range; start, index)]) + '?'
+                name-start = index + 1
+                index = index + 2
+                while index < input.length and (identifier-part; input[index])
+                    index = index + 1
+                names.append; (sql-text; input[(range; name-start, index)])
+                start = index
+            case else
+                index = index + 1
+    if start == 0
+        return instance sql-plan; source, names
+    output = output + (sql-text; input[(range; start, input.length)])
+    return instance sql-plan; output, names

@@ -14,23 +14,32 @@ capabilities = ["build", "filesystem", "threads", "networking"]
 [rust-dependencies.sqlx-core]
 version = "=0.9.0"
 default-features = false
+# Executor::describe requires the shared offline trait and all driver implementations.
+features = ["offline"]
 effects = ["build", "filesystem", "threads"]
 
 [rust-dependencies.sqlx]
 version = "=0.9.0"
 default-features = false
-features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-ring-native-roots"]
+features = ["runtime-tokio", "sqlite", "postgres", "mysql", "tls-rustls-ring-native-roots"]
+effects = ["build", "filesystem", "threads", "networking"]
+
+[rust-dependencies.sqlx-mysql]
+version = "=0.9.0"
+default-features = false
+features = ["offline"]
 effects = ["build", "filesystem", "threads", "networking"]
 
 [rust-dependencies.sqlx-postgres]
 version = "=0.9.0"
 default-features = false
+features = ["offline"]
 effects = ["build", "filesystem", "threads", "networking"]
 
 [rust-dependencies.sqlx-sqlite]
 version = "=0.9.0"
 default-features = false
-features = ["bundled"]
+features = ["bundled", "offline"]
 effects = ["build", "filesystem", "threads"]
 
 [rust-dependencies.libsqlite3-sys]

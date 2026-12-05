@@ -1,0 +1,123 @@
+namespace app/concurrency
+
+from /core/collections import range
+from /core/filesystem import filesystem-capability, filesystem-metadata, filesystem-write-atomic
+from /core/filesystem/paths import path
+from /core/time import clock, duration
+from /streaky/dbkit import config, connect, connection, statement, integer-value
+from /app/assertions import scenario-failure, assert-equal-int, assert-equal-bool
+
+async function mysql-query-integer int64; prepared shared ref statement
+    rows = await prepared.query;
+    record = rows.fetch;
+    if record != none
+        return (record.get; 0).as-integer;
+    throw scenario-failure
+
+async function use-mysql-wrapper int; prepared shared ref statement, execute bool
+    if execute
+        await prepared.execute;
+    else
+        assert-equal-int; (await mysql-query-integer; prepared), 23
+    return 1
+
+async function check-mysql-wrapper-busy; database shared ref connection, prepared shared ref statement, observer shared ref connection, running shared ref statement, execute bool
+    await database.begin;
+    await observer.begin;
+    await observer.execute; 'UPDATE dbkit_mysql_wrapper_busy SET marker = 99 WHERE id = 1'
+    group = task-group; int
+    try
+        group.spawn; (use-mysql-wrapper; prepared, execute)
+        await wait-for-mysql-locking-read; running
+        await expect-wrapper-error; prepared, 'connection-busy'
+    finally
+        try
+            await observer.rollback;
+        finally
+            outcomes = await group.drain;
+            assert-equal-bool; outcomes[0].completed, true
+    assert-equal-int; (await mysql-query-integer; prepared), 23
+    await database.rollback;
+
+public async function mysql-wrapper-busy-scenario; dsn string
+    database = await connect; (instance config; 'mysql', dsn)
+    observer = await connect; (instance config; 'mysql', dsn)
+    try
+        await observer.execute; 'DROP TABLE IF EXISTS dbkit_mysql_wrapper_busy'
+        await observer.execute; 'CREATE TABLE dbkit_mysql_wrapper_busy (id BIGINT PRIMARY KEY, marker BIGINT) ENGINE=InnoDB'
+        await observer.execute; 'INSERT INTO dbkit_mysql_wrapper_busy VALUES (1, 23)'
+        await database.execute; 'SET SESSION innodb_lock_wait_timeout = 15'
+        id-query = await database.prepare; 'SELECT CONNECTION_ID()'
+        id = await mysql-query-integer; id-query
+        id-query.close;
+        running = await observer.prepare; 'SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = :id AND INFO LIKE \'%FOR UPDATE%\''
+        running.bind; 'id', (integer-value; id)
+        prepared = await database.prepare; 'SELECT marker FROM dbkit_mysql_wrapper_busy WHERE id = 1 FOR UPDATE'
+        await check-mysql-wrapper-busy; database, prepared, observer, running, false
+        await check-mysql-wrapper-busy; database, prepared, observer, running, true
+        prepared.close;
+        await expect-wrapper-error; prepared, 'statement-closed'
+    finally
+        await observer.close;
+        await database.close;
+    print; 'mysql-wrapper-busy=true'
+
+async function commit-mysql int; database shared ref connection, raw bool
+    if raw
+        await database.execute; '  cOmMiT WORK; '
+    else
+        await database.commit;
+    return 1
+
+async function await-mysql-held-reply; ready-path string
+    authority = filesystem-capability;
+    paused = instance path; ready-path + '.paused'
+    for attempt in (range; 0, 500)
+        if not (filesystem-metadata; authority, paused).failed
+            return
+        await clock::sleep; (duration::nanoseconds; 10000000)
+    throw scenario-failure
+
+private async function cancel-pending-control; database shared ref connection, prepared shared ref statement, committed shared ref statement, ready-path string, raw bool
+    group = task-group; int
+    group.spawn; (commit-mysql; database, raw)
+    try
+        await await-mysql-held-reply; ready-path
+        if raw
+            # COMMIT executed even though the caller has not received its reply.
+            assert-equal-int; (await mysql-query-integer; committed), 1
+        await expect-wrapper-error; prepared, 'connection-busy'
+    finally
+        group.cancel;
+        outcomes = await group.drain;
+        assert-equal-bool; outcomes[0].cancelled, true
+
+public async function mysql-control-cancellation-scenario; dsn string, relay-dsn string, ready-path string, mode string
+    database = await connect; (instance config; 'mysql', relay-dsn)
+    observer = await connect; (instance config; 'mysql', dsn)
+    try
+        await observer.execute; 'DROP TABLE IF EXISTS dbkit_mysql_control_cancel'
+        await observer.execute; 'CREATE TABLE dbkit_mysql_control_cancel (id BIGINT PRIMARY KEY) ENGINE=InnoDB'
+        committed = await observer.prepare; 'SELECT COUNT(*) FROM dbkit_mysql_control_cancel WHERE id = 1'
+        prepared = await database.prepare; 'SELECT 7'
+        await database.begin;
+        await database.execute; 'INSERT INTO dbkit_mysql_control_cancel VALUES (1)'
+        assert-equal-int; (await mysql-query-integer; committed), 0
+        raw = mode == 'mysql-raw-control-cancel'
+        # Hold public commit()'s transaction-state preflight or raw COMMIT's reply.
+        saved = filesystem-write-atomic; (filesystem-capability;), (instance path; ready-path), b''
+        assert-equal-bool; saved.failed, false
+        await cancel-pending-control; database, prepared, committed, ready-path, raw
+        assert-equal-bool; (database.is-open;), false
+        await expect-wrapper-error; prepared, 'connection-closed'
+        if not raw
+            # Public commit() never passed preflight. Reclaiming the key proves
+            # the server actually rolled back, rather than hiding a live write.
+            assert-equal-int; (await mysql-query-integer; committed), 0
+            await observer.execute; 'SET SESSION innodb_lock_wait_timeout = 5'
+            inserted = await observer.execute; 'INSERT INTO dbkit_mysql_control_cancel VALUES (1)'
+            assert-equal-int; inserted.affected, 1
+    finally
+        await observer.close;
+        await database.close;
+    print; mode + '=true'

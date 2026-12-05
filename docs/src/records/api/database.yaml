@@ -18,7 +18,7 @@ documentation:
   blocks:
     - type: markdown
       markdown: |-
-        Import the public API from `/streaky/dbkit`. SQLite and PostgreSQL use the
+        Import the public API from `/streaky/dbkit`. SQLite, PostgreSQL, and MySQL use the
         same connection, statement, value and result types. Runtime selection uses
         `config`, not a backend-specific import. SQLx 0.9 supplies concrete native
         runtimes; connections stay private, without a database-shaped Rust facade.
@@ -31,11 +31,10 @@ documentation:
             `config` takes `driver string = 'sqlite'` and
             `database string = ':memory:'`. The database setting is interpreted
             by the selected driver, not as a portable DSN. See [[dbkit.drivers]]
-            for availability, [[dbkit.drivers.sqlite]] for filename handling and
-            [[dbkit.drivers.postgresql]] for PostgreSQL URLs and native contracts.
+            for availability and each driver's connection settings.
             | Entry point | Contract |
             | --- | --- |
-            | `available-drivers` | Returns a list containing `sqlite` and `postgres`. |
+            | `available-drivers` | Returns `sqlite`, `postgres`, and `mysql`. |
             | `await connect; settings` | Returns a `shared ref connection`. |
             | `await connection.prepare; sql` | Performs SQLx connection-bound preparation and returns a reusable dbkit statement wrapper with owned metadata. |
             | `await connection.execute; sql` | Prepares, executes without parameters, closes the temporary wrapper, and returns `execution-result`. |
@@ -44,8 +43,7 @@ documentation:
             | `connection.in-transaction` | Reports last verified driver transaction state; false after close, or `transaction-state-unknown` after cancellation until another live operation refreshes it. |
             | `await connection.close` | Invalidates its statement wrappers and closes the native connection. Close is idempotent and rolls back any uncommitted transaction on shutdown. |
 
-            `mysql` remains reserved but returns `driver-unavailable`;
-            other unknown names return `unknown-driver`. There is no fallback.
+            Unknown names return `unknown-driver`. There is no fallback.
             Application helpers receive the same shared handle. Sharing one
             connection does not serialize callers: overlapping operations on it
             fail with `connection-busy`. Independent connections and their locking
@@ -82,11 +80,14 @@ documentation:
             current sequential-schema workaround and concurrent-DDL limitation
             remain documented at [[dbkit.drivers.sqlite#schema-changes]].
             PostgreSQL retains its prepared execution cache; see
-            [[dbkit.drivers.postgresql#parameters]]. Reusing dbkit wrappers and
-            retained bindings is supported on both backends.
+            [[dbkit.drivers.postgresql#parameters]]. MySQL also retains cached
+            execution statements and obtains fresh empty-result columns without
+            clearing the cache; see [[dbkit.drivers.mysql#schema-changes]].
+            Reusing dbkit wrappers and retained bindings is supported on all
+            three backends.
 
             The selected driver's scanner rewrites named occurrences into native
-            positions (`?` for SQLite and `$1`, `$2`, and so on for PostgreSQL).
+            positions (`?` for SQLite and MySQL; `$1`, `$2`, and so on for PostgreSQL).
             It rejects SQL NUL, unterminated quoted/comment regions and multiple
             statements outside quoted bodies. An optional trailing semicolon and
             comments are accepted. Exact quote, comment, cast, array and operator
@@ -95,7 +96,7 @@ documentation:
             Bind runtime values; never interpolate them into SQL. Binding does
             not quote table or column names. PostgreSQL's type inference can
             require explicit parameter casts even when SQLite accepts the same
-            named SQL. Neither scanner is a query builder.
+            named SQL. The scanners are not query builders.
     - id: values
       title: Values and conversions
       blocks:
@@ -154,7 +155,7 @@ documentation:
             `no-transaction`. Nested transaction/savepoint helpers are not
             implemented. Raw SQL is reflected in `in-transaction`, including
             SQLite's implicit rollback and PostgreSQL's failed transaction state.
-            Neither driver infers truth from SQLx's transaction-depth counter.
+            dbkit does not infer transaction state from SQLx's transaction-depth counter.
             Driver-specific inspection and recovery behavior are documented on
             the relevant driver page. Failed commit/rollback operations raise a
             database error; inspect state before deciding how to recover.
@@ -180,11 +181,12 @@ documentation:
             already buffered results remain usable. Close and statement
             destruction are idempotent.
 
-            Cancellation finalizers return native connection ownership and release
-            leases synchronously; they never await the locked handle. Transaction
-            state reads are unknown while a lease is active. PostgreSQL preserves
+            Cancellation finalizers release leases synchronously; they never
+            await the locked handle. MySQL retires the connection on interrupted
+            native I/O (see [[dbkit.drivers.mysql#transactions]]).
+            Transaction state reads are unknown while a lease is active. PostgreSQL preserves
             its prior observation when local validation rejects an operation
-            before native I/O. Once I/O starts, cancellation makes state unknown:
+            before native I/O. On a connection that remains open, cancellation makes state unknown:
             `in-transaction` raises `transaction-state-unknown` rather than returning
             stale state, and a later live operation refreshes it. Cancellation does
             not promise a server query interrupt, so reuse or close can wait for
@@ -207,7 +209,7 @@ documentation:
             consume the original error or its cause, and repeated observations
             use the same ordinary call syntax.
 
-            Stable categories include `driver-unavailable`, `unknown-driver`,
+            Stable categories include `unknown-driver`,
             `configuration`, `sql-syntax`, `parameter-style`, `multiple-statements`,
             `missing-parameter`, `unknown-parameter`, `conversion`,
             `column-not-found`, `ambiguous-column`, `connection-closed`,
@@ -272,12 +274,36 @@ documentation:
               probes because SQLx's exact ReadyForQuery status is private. This is
               extra live-operation I/O, never cancellation-finalizer I/O. Retire
               it when a supported public accessor provides exact native state.
+            - `mysql-describe-columns` gets fresh column names for empty
+              results using SQLx's unprojected, uncached describe API. Retire
+              it when Terrane can call the uncached describe and read its
+              columns, or when SQLx exposes execution metadata without rows.
+            - `mysql-run-control` runs a canonical transaction command over the
+              simple protocol. Retire it when projected raw SQL construction
+              and execution work with a borrowed MySQL connection.
+            - `mysql-mariadb-state` selects the transaction probe by testing
+              for MariaDB's session variable and inspecting the native server
+              error number. Retire it when server detection is unnecessary
+              for transaction state, or when the raw probe and native error
+              number can both be used from Terrane.
+            - `mysql-transaction-state` uses MariaDB's transaction variable or
+              the Oracle MySQL GTID-setting guard over the simple protocol.
+              It needs raw execution and access to the native error number.
+              Retire it when SQLx exposes its connection's server-status flags.
+            - `mysql-parameter-count` reads the scalar right variant of SQLx's
+              parameter metadata. Retire it when projection exposes that variant;
+              it currently exposes only the left, type-list variant.
+            - `mysql-has-text-collation` uses SQLx's string compatibility
+              check to distinguish character collations from the binary
+              character set when metadata names are ambiguous. Retire it
+              when projected APIs expose the check or the column collation.
   see-also:
     - dbkit.guide.introduction
     - dbkit.tutorial.basic-database
     - dbkit.drivers
     - dbkit.drivers.sqlite
     - dbkit.drivers.postgresql
+    - dbkit.drivers.mysql
 provenance:
   specification: []
   conformance: []

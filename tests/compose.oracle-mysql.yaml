@@ -1,0 +1,21 @@
+services:
+  oracle-mysql:
+    image: mysql:9
+    environment:
+      MYSQL_DATABASE: dbkit_test
+      MYSQL_USER: dbkit_test
+      MYSQL_PASSWORD: dbkit_test
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_RANDOM_ROOT_PASSWORD: "1"
+    ports:
+      - "127.0.0.1::3306"
+    volumes:
+      - type: bind
+        source: ./.state/oracle-mysql
+        target: /var/lib/mysql
+    healthcheck:
+      # TCP does not reach the temporary server used during initialization.
+      test: ["CMD", "mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=dbkit_test", "--password=dbkit_test", "--database=dbkit_test", "--execute=SELECT 1"]
+      interval: 1s
+      timeout: 3s
+      retries: 60

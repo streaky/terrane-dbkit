@@ -222,17 +222,17 @@ documentation:
         - type: markdown
           markdown: |-
             Use the repository test runner on a Linux host with Python 3, Docker
-            Engine and Docker Compose available. It runs dbkit unit tests, SQLite
-            integration and PostgreSQL integration by default. `--postgres-only`
+            Engine and Docker Compose available. It runs dbkit unit tests and SQLite,
+            PostgreSQL, and MySQL integration by default. `--postgres-only`
             selects the PostgreSQL suite
             while keeping the same reset and cleanup rules. `--terrane` overrides
             the compiler path; the `TERRANE` environment variable is also accepted.
 
-            The stack uses `postgres:18-bookworm`, a TCP health check for the final
+            The stack uses `postgres:19-bookworm`, a TCP health check for the final
             server (not its temporary initialization socket), and a dynamically
             allocated loopback port. Data is bind-mounted from the fixed ignored
             `packages/dbkit/tests/.state/postgres` directory to
-            `/var/lib/postgresql`, with the PostgreSQL 18 cluster beneath it. This
+            `/var/lib/postgresql`, with the versioned cluster beneath it. This
             is a dedicated disposable test database, never a production data path.
 
             At the start of every managed run the runner takes its checkout-local

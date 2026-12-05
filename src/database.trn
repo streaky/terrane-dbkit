@@ -71,18 +71,6 @@ private function row-value native-value; record ref native-row, index int
 private function value-kind string; value ref native-value
     return (value.type_info;).name;
 
-# SQLx 0.9's uncached prepare is exposed only through the hidden describe API.
-# Retire this bridge when the projection exposes MySQL describe and its columns.
-private async function mysql-describe-columns (list of string)|none; native mutable ref mysql-connection, sql native-sql
-    columns (list of string)|none = rust
-        ::sqlx::Executor::describe(&mut *native, sql).await.ok().map(|description| {
-            let names = description.columns.iter()
-                .map(|column| ::sqlx::Column::name(column).to_owned())
-                .collect();
-            terrane_collection_support::List::new(names)
-        })
-    return move columns
-
 # SQLx transaction depth does not track raw BEGIN/COMMIT or implicit SQLite
 # rollback. Inspect the actual connection while its worker is exclusively locked.
 # Retirement requires an awaitable projected handle loan and safe autocommit

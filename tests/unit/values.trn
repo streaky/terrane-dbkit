@@ -3,7 +3,6 @@ namespace streaky/dbkit
 from /core/collections import list
 from /core/testing import assert-equal-bool, assert-equal-int, assert-equal-string
 from /core/errors import throwable
-from /core/encodings import utf8
 
 function test-strict-values-and-null throws throwable;
     integer = integer-value; 42
@@ -79,9 +78,9 @@ function test-result-exhaustion-is-not-sql-null throws throwable;
 
 function test-structured-error-survives-typed-catch throws throwable;
     handled bool = false
-    message = b'quoted " text\0with nul'.decode; utf8
+    message = "quoted \"text\"\\path\0with nul\ncafé"
     try
-        throw database-error; 'custom-code', 'custom-operation', message, 'native-123', 'example'
+        throw database-error; 'custom-code', 'custom-operation', message, 'native-123', 'custom","driver":"other'
     catch database-error as failure
         handled = true
         details = error-details; failure
@@ -89,5 +88,5 @@ function test-structured-error-survives-typed-catch throws throwable;
         assert-equal-string; details.operation, 'custom-operation'
         assert-equal-string; details.detail, message
         assert-equal-string; details.native-code, 'native-123'
-        assert-equal-string; details.driver, 'example'
+        assert-equal-string; details.driver, 'custom","driver":"other'
     assert-equal-bool; handled, true

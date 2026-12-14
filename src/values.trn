@@ -3,15 +3,13 @@ namespace streaky/dbkit
 from /core/collections import list
 from /core/errors import throwable, coercion-error
 from /core/documents import document-value, make-document-string
-from /core/documents/json import canonical-json, parse-json, default-json-options
+from /core/documents/json import parse-json, default-json-options
 
 # Like HTTP-server's throwable boundary, retain structured data in message until
 # typed catches preserve source payloads (dbkit/typed-catch-fields).
 private function error-string string; value string
-    encoded = canonical-json; (make-document-string; value)
-    if encoded.failed
-        throw coercion-error
-    return encoded.value.encoded
+    # String documents already carry their JSON encoding. Building an error must not throw.
+    return (make-document-string; move value).encoded
 
 public class database-error implements throwable
     code string = ''

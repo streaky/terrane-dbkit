@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Constructing a `database-error` no longer throws `coercion-error`, so callers
+  can declare just `throws database-error`. The message format is unchanged.
+
 - Added the `mysql` driver for MySQL and MariaDB to the existing connection,
   statement, and value API. Unknown driver names still raise `unknown-driver`;
   `driver-unavailable` is no longer emitted. While a connection has an active

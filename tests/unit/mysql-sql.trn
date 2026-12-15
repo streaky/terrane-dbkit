@@ -5,13 +5,11 @@ from /core/errors import throwable
 from /core/testing import assert-equal-bool, assert-equal-int, assert-equal-string
 
 function test-mysql-literal-control-canonicalizes-complete-commands throws throwable;
-    source = "\t BeGiN\tWORK ;\r\n"
-    begin-command = mysql-literal-control; source
+    begin-command = mysql-literal-control; "\t BeGiN\tWORK ;\r\n"
     assert-equal-bool; begin-command != none, true
     if begin-command != none
         assert-equal-string; begin-command, 'BEGIN'
-    source = "sTaRt \n\t TrAnSaCtIoN"
-    start-command = mysql-literal-control; source
+    start-command = mysql-literal-control; "sTaRt \n\t TrAnSaCtIoN"
     assert-equal-bool; start-command != none, true
     if start-command != none
         assert-equal-string; start-command, 'START TRANSACTION'

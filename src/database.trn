@@ -335,8 +335,7 @@ private class database-driver
         plan = compile-sql; source
         native = this.acquire; 'prepare'
         try
-            fence-text = 'PRAGMA table_list'
-            fence-sql = checked-sql; fence-text
+            fence-sql = checked-sql; 'PRAGMA table_list'
             fence-arguments = native-arguments::default;
             # Run the schema fence without reusing SQLx 0.9's stale-schema metadata.
             await native-query; fence-sql, move fence-arguments
@@ -655,8 +654,7 @@ public class statement
         try
             prepared = owner.take-statement; this.id
             try
-                fence-text = 'PRAGMA table_list'
-                fence-sql = checked-sql; fence-text
+                fence-sql = checked-sql; 'PRAGMA table_list'
                 fence-arguments = native-arguments::default;
                 # Run the schema fence without reusing SQLx 0.9's stale-schema metadata.
                 await native-query; fence-sql, move fence-arguments
@@ -693,8 +691,7 @@ public class statement
         try
             prepared = owner.take-statement; this.id
             try
-                fence-text = 'PRAGMA table_list'
-                fence-sql = checked-sql; fence-text
+                fence-sql = checked-sql; 'PRAGMA table_list'
                 fence-arguments = native-arguments::default;
                 # Run the schema fence without reusing SQLx 0.9's stale-schema metadata.
                 await native-query; fence-sql, move fence-arguments
@@ -715,7 +712,7 @@ public class statement
                 owner.transaction-known = true
                 records list of row = list;
                 first-row bool = true
-                for record in ref native-records
+                for record in native-records
                     if first-row
                         columns = row-columns; record
                         first-row = false
@@ -800,7 +797,7 @@ public class statement
                 columns = postgres-columns; prepared
                 records list of row = list;
                 first-row bool = true
-                for record in ref native-records
+                for record in native-records
                     if first-row
                         columns = postgres-row-columns; record
                         first-row = false
@@ -892,7 +889,7 @@ public class statement
                     throw mysql-failure; 'query'
                 columns list of string = list;
                 first-row bool = true
-                for record in ref native-records
+                for record in native-records
                     if first-row
                         columns = mysql-row-columns; record
                         first-row = false
@@ -924,20 +921,18 @@ public async function connect shared ref connection; settings config
         throw database-error; 'configuration', 'connect', 'database path or connection URL must not be empty', '', settings.driver
     try
         if settings.driver == 'postgres'
-            postgres-settings = postgres-options::from_str; settings.database
-            postgres-native postgres-connection = await postgres-settings.connect;
+            postgres-native postgres-connection = await (postgres-options::from_str; settings.database).connect;
             postgres-driver = shared ref (instance database-driver; none, move postgres-native)
             return shared ref (instance connection; postgres-driver)
         if settings.driver == 'mysql'
-            mysql-settings = mysql-connect-options; settings.database
-            mysql-native mysql-connection = await mysql-settings.connect;
+            mysql-native mysql-connection = await (mysql-connect-options; settings.database).connect;
             mariadb-state = await mysql-mariadb-state; mysql-native
             mysql-driver = shared ref (instance database-driver; none, none, move mysql-native, mariadb-state)
             return shared ref (instance connection; mysql-driver)
-        options = native-options::new;
-        options = options.filename; settings.database
-        options = options.create_if_missing; true
-        native native-connection = await options.connect;
+        native native-connection = await native-options::new;
+            .filename; settings.database
+            .create_if_missing; true
+            .connect;
         driver = shared ref (instance database-driver; move native)
         return shared ref (instance connection; driver)
     catch database-error as failure

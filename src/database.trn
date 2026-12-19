@@ -559,7 +559,11 @@ private class database-driver
         this.transaction-known = true
 
     function destruct;
-        await this.close;
+        # A foreign host can drop the entire request future mid-operation.
+        # In that case the operation owns the native handle and drops it;
+        # the last wrapper has nothing to reacquire or close.
+        if not this.busy
+            await this.close;
 
 public class connection
     private driver shared ref database-driver
